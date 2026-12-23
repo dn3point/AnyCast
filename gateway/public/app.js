@@ -518,13 +518,36 @@
       });
       $('copyBm').addEventListener('click', function () {
         var done = function () { toast('已复制，新建书签并把网址替换成这段代码'); };
-        if (navigator.clipboard && window.isSecureContext) {
-          navigator.clipboard.writeText(href).then(done, function () { window.prompt('复制这段代码：', href); });
-        } else {
-          window.prompt('复制这段代码：', href);
-        }
+        var fallback = function () {
+          if (copyText(href)) done(); else showCode(href);
+        };
+        if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(href).then(done, fallback);
+        else fallback();
       });
     });
+  }
+
+  /** Last resort: let the user copy by hand. Not window.prompt(), Chrome cuts its text to 2000 characters. */
+  function showCode(text) {
+    var box = $('bmCode') || el('textarea', { id: 'bmCode', readonly: '', rows: '4', style: 'width:100%;margin-top:8px;font-size:16px' });
+    box.value = text;
+    $('copyBm').parentNode.appendChild(box);
+    box.focus();
+    box.setSelectionRange(0, text.length);
+    toast('没能自动复制，请长按下面的代码 → 全选 → 复制');
+  }
+
+  /** The gateway is a plain http page, where the clipboard API does not exist. */
+  function copyText(text) {
+    var box = el('textarea', { readonly: '', style: 'position:fixed;top:0;left:0;opacity:0;font-size:16px' });
+    box.value = text;
+    document.body.appendChild(box);
+    box.focus();
+    box.setSelectionRange(0, text.length); // select() does nothing on iOS
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { /* not supported */ }
+    box.remove();
+    return ok;
   }
 
   function init() {

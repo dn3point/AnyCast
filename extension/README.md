@@ -6,11 +6,11 @@
 
 | 浏览器 | 方法 |
 |--------|------|
-| **Firefox 安卓** | 需要 128+。调试：手机开 USB 调试，在电脑执行 `npx web-ext run -s extension -t firefox-android`。正式使用：`npx web-ext build -s extension` 打包，提交 addons.mozilla.org 签名；可以直接上架，也可以把签名后的 .xpi 传到手机，在“关于 Firefox”里连点 5 次徽标后，用“从文件安装扩展”安装。 |
+| **Firefox 安卓** | 需要 128+。调试：手机开 USB 调试，在电脑执行 `npx web-ext run -s extension -t firefox-android`。正式使用：先签名再从文件安装，步骤见[安装教程](../docs/SETUP.md#浏览器扩展抓取能力最强)。 |
 | **Vivaldi 安卓** | 新版支持从 Chrome 应用商店安装扩展，需要先把扩展上架。 |
 | **Chrome 安卓、Edge 安卓正式版** | 装不了这个扩展，请用[书签脚本](../README.md)。 |
-| **Safari（iOS / iPadOS / macOS）** | 在 Mac 上执行 `xcrun safari-web-extension-converter extension/`，用 Xcode 构建到 iPhone，再在“设置 → Safari → 扩展”中启用并允许所有网站。 |
-| **电脑 Chrome / Edge** | 打开 `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选择 `extension/` 目录。 |
+| **Safari（iOS / iPadOS / macOS）** | 在 Mac 上执行 `xcrun safari-web-extension-packager extension/`（旧版 Xcode 里叫 `safari-web-extension-converter`），用 Xcode 构建到 iPhone，再在“设置 → App → Safari 浏览器 → 扩展”中启用并允许所有网站。免费 Apple 账号安装的扩展 7 天后失效，要重新安装。 |
+| **电脑 Chrome / Edge** | 打开 `chrome://extensions` → 开发者模式 → 加载未打包的扩展程序 → 选择 `extension/` 目录。 |
 | **电脑 Firefox** | `about:debugging` → 此 Firefox → 临时载入附加组件 → 选择 `extension/manifest.json`。 |
 
 安装后打开扩展设置，填写网关地址（例如 `http://192.168.1.10:8090`）。
@@ -42,4 +42,4 @@
 | `storage` | 保存网关地址等设置 |
 | `tabs` | 在新标签页打开投屏面板、识别当前标签页 |
 
-所有数据只发送到你自己配置的局域网网关（局域网内是明文 HTTP）。目前只在桌面 Chromium 里测试过。
+所有数据只发送到你自己配置的局域网网关（局域网内是明文 HTTP）。Firefox 要求扩展声明会传出哪些数据，这里声明的是浏览活动、网页内容和登录信息，接收方就是你的网关。目前只在桌面 Chromium 里测试过。

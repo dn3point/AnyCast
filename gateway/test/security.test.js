@@ -178,3 +178,10 @@ test('abandoned sessions, and the cookies in them, are dropped', () => {
   assert.ok(!g.gw.casts.sessions.has('idle'));
   assert.equal(g.gw.relay.get(src.id), undefined);
 });
+
+test('the command line refuses an access token that browsers cannot send', () => {
+  const bin = require('node:path').join(__dirname, '../bin/anycast.js');
+  const r = require('node:child_process').spawnSync(process.execPath, [bin, '--port', '0', '--no-discovery', '--token', '我的口令'], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /访问令牌只能用英文/);
+});

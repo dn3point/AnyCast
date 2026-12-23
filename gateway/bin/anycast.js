@@ -77,6 +77,11 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  // Browsers cannot put anything else in the Authorization header.
+  if (opts.token && !/^[\x21-\x7e]+$/.test(opts.token)) {
+    console.error('访问令牌只能用英文字母、数字和英文符号，不能有中文或空格。');
+    process.exit(2);
+  }
   const gw = createGateway(opts);
   await gw.listen(opts.host);
   const addresses = ipv4Interfaces().map((a) => a.address);
@@ -100,6 +105,11 @@ async function main() {
 }
 
 main().catch((err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`端口 ${err.port} 已被占用：可能已经有一个 AnyCast 在运行（关掉那个窗口），或换一个端口：`);
+    console.error(`  node gateway/bin/anycast.js --port ${err.port + 1}`);
+    process.exit(1);
+  }
   console.error(err.stack || err.message);
   process.exit(1);
 });

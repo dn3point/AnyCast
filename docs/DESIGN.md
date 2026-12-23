@@ -237,7 +237,7 @@ Safari 没有可用的 `webRequest`，只能靠页面嗅探加 Cookie 接口，�
 
 ## 11. 测试与验证状态
 
-`npm test`（118 个用例）和 `npm run test:browser`（13 个用例，真实 Chromium）。
+`npm test`（119 个用例）和 `npm run test:browser`（14 个用例，真实 Chromium）。
 
 **已经验证的**
 - 模拟的“难投屏”网站（防盗链、AES-128、伪装切片、DASH、音视频分离、DRM、断线、错误页返回 200 等）投到模拟的 DLNA 电视和 Chromecast。模拟电视和真电视一样不带 Cookie 和 Referer，按自己支持的格式真实拉流。

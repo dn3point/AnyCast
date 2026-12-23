@@ -20,6 +20,8 @@
 
 支持的协议：DLNA/UPnP（大多数智能电视自带，有的需要在设置里打开）、Chromecast / Google TV，以及任何带浏览器的电视。
 
+**第一次安装请看 [详细安装教程](docs/SETUP.md)**：Windows / Mac / 树莓派 / NAS、各品牌电视、iPhone 和安卓，每一步都有说明，附排错表。
+
 ## 快速开始
 
 ### 1. 运行网关
@@ -31,7 +33,11 @@ git clone https://github.com/dn3point/AnyCast.git
 ```
 
 ```bash
-cd AnyCast && npm start
+cd AnyCast
+```
+
+```bash
+npm start
 ```
 
 启动后会打印访问地址，例如 `http://192.168.1.10:8090`。网关没有任何 npm 依赖。可选增强：
@@ -76,8 +82,8 @@ npm test
 npm run test:browser
 ```
 
-- `npm test`：118 个单元 + 端到端用例（模拟防盗链网站、模拟 DLNA 电视、模拟 Chromecast、真实 ffmpeg、安全用例）。
-- `npm run test:browser`：13 个用例，需要 Playwright + Chromium，测试真实加载的扩展、书签脚本完整流程、电视接收页播放。
+- `npm test`：119 个单元 + 端到端用例（模拟防盗链网站、模拟 DLNA 电视、模拟 Chromecast、真实 ffmpeg、安全用例）。
+- `npm run test:browser`：14 个用例，需要 Playwright + Chromium，测试真实加载的扩展、书签脚本完整流程、电视接收页播放。
 
 ```
 gateway/
@@ -92,6 +98,7 @@ gateway/
   public/                 手机遥控页、电视接收端、书签脚本
   tools/fake-dlna-tv.js   模拟电视
 extension/                浏览器扩展（MV3）
+docs/SETUP.md             安装教程
 docs/DESIGN.md            设计文档
 ```
 

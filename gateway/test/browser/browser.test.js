@@ -12,6 +12,8 @@ const path = require('node:path');
 const { startOrigin } = require('../fixtures/origin');
 const { startFakeTv } = require('../../tools/fake-dlna-tv');
 const { startGateway, serve, until } = require('../helpers');
+const { createGateway } = require('../../src/server');
+const { ipv4Interfaces } = require('../../src/discovery/interfaces');
 const media = require('../fixtures/media');
 const { ffmpegAvailable } = require('../../src/transcode');
 
@@ -168,6 +170,37 @@ test('bookmarklet: finds what starts playing after it was opened, also with a st
   await context.close();
 });
 
+test('phone UI: "copy code" works on the plain http page a phone sees', { skip: SKIP }, async (t) => {
+  const lan = ipv4Interfaces()[0]?.address;
+  if (!lan) return t.skip('no network interface');
+  const own = createGateway({ port: 0, discovery: false });
+  await own.listen('0.0.0.0');
+  const lanBrowser = await chromium.launch({ args: ['--no-proxy-server'] }); // 127.0.0.1 would count as secure
+  try {
+    const page = await (await lanBrowser.newContext()).newPage();
+    let asked = false;
+    page.on('dialog', (d) => { asked = true; return d.dismiss(); });
+    await page.goto(`http://${lan}:${own.port}/`);
+    assert.equal(await page.evaluate(() => window.isSecureContext), false);
+    await page.waitForFunction(() => document.getElementById('bookmarklet').href.startsWith('javascript:'));
+    await page.click('#copyBm');
+    await page.waitForFunction(() => /已复制/.test(document.body.textContent));
+    assert.equal(asked, false);
+    await page.click('#urlInput');
+    await page.keyboard.press('Control+V');
+    const code = await page.getAttribute('#bookmarklet', 'href');
+    assert.equal(await page.inputValue('#urlInput'), code);
+    // a browser that refuses to copy shows the whole code instead
+    await page.evaluate(() => { document.execCommand = () => false; });
+    await page.click('#copyBm');
+    assert.equal(await page.inputValue('#bmCode'), code);
+    assert.equal(asked, false);
+  } finally {
+    await lanBrowser.close();
+    await own.close();
+  }
+});
+
 test('phone UI: one site\'s cookie is not sent to the next; hand-off to a LAN address asks first', { skip: SKIP }, async () => {
   const context = await browser.newContext();
   const ui = await context.newPage();
@@ -258,6 +291,7 @@ test('phone UI: -10 s / +10 s work when the TV does not know the duration', { sk
   await ui.waitForFunction(() => document.getElementById('posText').textContent === '40:00');
   await ui.click('#fwd10');
   await ui.click('#back10');
+  await until(() => seeks.length >= 2);
   assert.deepEqual(seeks, [2410, 2390]);
   await context.close();
 });
