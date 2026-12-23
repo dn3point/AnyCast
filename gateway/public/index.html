@@ -46,7 +46,7 @@
         <ul class="tips">
           <li>确认手机、电视、运行网关的设备在<strong>同一个 Wi-Fi</strong>。</li>
           <li>电视需开启 DLNA / “投屏接收” / “无线显示”或乐播投屏等功能（多数智能电视默认开启）。</li>
-          <li>老电视或没有 DLNA 的电视：用电视自带浏览器打开 <code id="tvUrl"></code>，它就会出现在上面列表里。</li>
+          <li>老电视或没有 DLNA 的电视：用电视自带浏览器打开 <code id="tvUrl"></code><span id="tvCode" hidden>（配对码 <code></code>）</span>，它就会出现在上面列表里。</li>
         </ul>
         <form id="addForm" class="add-form">
           <label>手动添加
@@ -71,6 +71,7 @@
         <label>Referer<input id="refererInput" placeholder="可选，默认使用网页链接"></label>
       </details>
       <div id="candidates" class="list" role="radiogroup" aria-label="视频列表"></div>
+      <button id="deeperBtn" class="ghost" type="button" hidden>都不是？让网关深入查找</button>
     </section>
 
     <section class="card cast-card">
@@ -79,7 +80,7 @@
           <option value="auto">自动（推荐）</option>
           <option value="direct">直连：电视直接拉流</option>
           <option value="proxy">代理：经网关中转（解决防盗链/跨域）</option>
-          <option value="transcode">转封装：ffmpeg 合成 TS（兼容老电视）</option>
+          <option value="transcode">转封装：用 ffmpeg 重新打包（兼容性最好）</option>
         </select>
       </label>
       <button id="castBtn" class="primary" type="button" disabled>投屏到电视</button>
@@ -110,14 +111,14 @@
     <section class="card">
       <div class="card-head"><h2>在任意网页一键投屏</h2></div>
       <ol class="howto">
-        <li><strong>书签脚本（iOS Safari / 安卓 Chrome 等所有浏览器）</strong><br>
+        <li><strong>书签脚本（安卓 Chrome、iOS Safari 等）</strong><br>
           复制下面的代码，新建一个书签，把网址替换成这段代码，起名“投屏”。看视频时打开书签（安卓 Chrome 在地址栏输入“投屏”再点它）。
           <div class="bm">
             <a id="bookmarklet" href="#" class="bm-link">📺 投屏</a>
             <button id="copyBm" type="button" class="ghost">复制代码</button>
           </div>
         </li>
-        <li><strong>浏览器扩展（Firefox 安卓 / Edge 安卓 / Safari iOS / 电脑浏览器）</strong><br>
+        <li><strong>浏览器扩展（Firefox 安卓 / Safari iOS / 电脑浏览器）</strong><br>
           安装仓库里的 <code>extension/</code>，能抓到书签脚本抓不到的请求（含 HttpOnly 登录 Cookie），网页上会出现悬浮“投屏”按钮。</li>
         <li><strong>直接粘贴</strong>：分享 → 复制链接 → 粘贴到上面的输入框。</li>
       </ol>

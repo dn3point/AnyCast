@@ -3,8 +3,9 @@
  * document_start (all frames) so it sees what the site's player does:
  *   - fetch() / XMLHttpRequest URLs and response types (catches m3u8 / mpd
  *     loaded by hls.js, dash.js, video.js, DPlayer, xgplayer, ...)
+ *   - files the player reads piece by piece (separate picture / sound tracks)
  *   - MediaSource attachment (blob: video src means "real URL is elsewhere")
- *   - EME (requestMediaKeySystemAccess) => the stream is DRM protected
+ *   - EME keys attached to a <video> => what plays is DRM protected
  *   - <video src=...> assignments and play events
  * Findings are posted to the isolated-world content script via postMessage.
  */
@@ -15,7 +16,11 @@
 
   var RE = /\.(m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(\?|#|$)|[?&](type|format)=m3u8/i;
   var SEGMENT = /\.(ts|m4s|aac|vtt|key)(\?|#|$)/i;
+  // One .m4s per URL is a segment of something with a manifest. The same URL again
+  // and again is a whole file read in ranges: a picture or sound track of its own.
+  var TRACK = /\.m4s(\?|#|$)/i;
   var seen = Object.create(null);
+  var reads = Object.create(null);
 
   function post(msg) {
     msg.__anycast = 1;
@@ -26,15 +31,27 @@
     try { return new URL(u, location.href).href; } catch (e) { return null; }
   }
 
-  function report(url, how, kind) {
+  function isMaster(text) {
+    return String(text || '').indexOf('#EXT-X-STREAM-INF') >= 0;
+  }
+
+  // `master`: the playlist that lists all qualities, languages and subtitles. The
+  // player fetches those too, and they must not be mistaken for the film.
+  function report(url, how, kind, master) {
     if (!url || typeof url !== 'string' || /^(blob|data|about):/i.test(url)) return;
     var u = abs(url);
     if (!u) return;
+    if (!kind && TRACK.test(u)) {
+      reads[u] = (reads[u] || 0) + 1;
+      if (reads[u] < 2) return;
+      kind = 'progressive';
+      how = 'track';
+    }
     // Re-report once the response confirms the type (URL first, content-type later).
-    if (seen[u] && (!kind || seen[u] === kind)) return;
+    if (seen[u] && !master && (!kind || seen[u] === kind)) return;
     if (!kind && (!RE.test(u) || SEGMENT.test(u))) return;
     seen[u] = kind || 'url';
-    post({ items: [{ url: u, how: how, kind: kind || null }] });
+    post({ items: [{ url: u, how: how, kind: kind || null, master: master || undefined }] });
   }
 
   function kindFromType(ct) {
@@ -55,6 +72,10 @@
         p.then(function (res) {
           var k = kindFromType(res.headers.get('content-type'));
           if (k) report(res.url || url, 'fetch', k);
+          if (k !== 'hls' && !/\.m3u8(\?|#|$)/i.test(res.url || url)) return;
+          res.clone().text().then(function (t) {
+            if (isMaster(t)) report(res.url || url, 'fetch', 'hls', true);
+          }, function () {});
         }, function () {});
       } catch (e) { /* ignore */ }
       return p;
@@ -77,7 +98,8 @@
               if (t.indexOf('#EXTM3U') === 0) k = 'hls';
               else if (/<MPD[\s>]/.test(String(this.responseText || '').slice(0, 512))) k = 'dash';
             }
-            if (k) report(this.responseURL || String(this.__anycastUrl), 'xhr', k);
+            var master = k === 'hls' && (this.responseType === '' || this.responseType === 'text') && isMaster(this.responseText);
+            if (k) report(this.responseURL || String(this.__anycastUrl), 'xhr', k, master);
           } catch (e) { /* ignore */ }
         });
       } catch (e) { /* ignore */ }
@@ -89,17 +111,28 @@
   var origCreate = URL.createObjectURL;
   URL.createObjectURL = function (obj) {
     try {
-      if (window.MediaSource && obj instanceof window.MediaSource) post({ mse: true });
+      // iPhones only have ManagedMediaSource.
+      if ((window.MediaSource && obj instanceof window.MediaSource) ||
+          (window.ManagedMediaSource && obj instanceof window.ManagedMediaSource)) post({ mse: true });
     } catch (e) { /* ignore */ }
     return origCreate.apply(this, arguments);
   };
 
-  // EME => DRM.
+  // EME. Players routinely *ask* which DRM systems exist, also for clear videos;
+  // only keys attached to a <video> mean that what it plays is protected.
+  var keySystem = 'DRM';
   if (navigator.requestMediaKeySystemAccess) {
     var origEme = navigator.requestMediaKeySystemAccess;
-    navigator.requestMediaKeySystemAccess = function (keySystem) {
-      if (!/clearkey/i.test(String(keySystem))) post({ drm: String(keySystem) });
+    navigator.requestMediaKeySystemAccess = function (name) {
+      keySystem = String(name);
       return origEme.apply(this, arguments);
+    };
+  }
+  if (window.HTMLMediaElement && HTMLMediaElement.prototype.setMediaKeys) {
+    var origSetKeys = HTMLMediaElement.prototype.setMediaKeys;
+    HTMLMediaElement.prototype.setMediaKeys = function (keys) {
+      if (keys && !/clearkey/i.test(keySystem)) post({ drm: keySystem });
+      return origSetKeys.apply(this, arguments);
     };
   }
 

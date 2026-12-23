@@ -3,6 +3,9 @@
 // media relay (/r), the ffmpeg remux endpoint (/t) and the TV web receiver (/tv).
 
 const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const log = require('./util/log');
@@ -13,7 +16,8 @@ const { CastManager, CastError } = require('./cast');
 const { extract } = require('./extract');
 const { serveTranscode, ffmpegAvailable } = require('./transcode');
 const tools = require('./extract/tools');
-const { ipv4Interfaces } = require('./discovery/ssdp');
+const { ipv4Interfaces } = require('./discovery/interfaces');
+const { PRIVATE_NAME } = require('./util/net-guard');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const VERSION = require('../../package.json').version;
@@ -29,26 +33,59 @@ const STATIC_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+// Pages that may call the API besides our own: the browser extension. Ordinary
+// web pages may not, or any site the user visits could take over the TV and use
+// the gateway to fetch things.
+const EXTENSION_ORIGIN = /^(?:chrome|moz|safari-web)-extension:\/\/[\w.-]+$/;
+
+function allowedOrigin(req) {
+  const { origin } = req.headers;
+  if (!origin) return true; // not a cross-origin browser request
+  if (EXTENSION_ORIGIN.test(origin)) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false; // "null": sandboxed frames, local files
+  }
+}
+
+/**
+ * DNS rebinding: a hostile site can point its own name at our address and then
+ * counts as "same origin". Such a request still carries the site's name in Host,
+ * so only accept names that cannot be registered on the public internet.
+ */
+function allowedHost(req, extra) {
+  const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!host || net.isIP(host)) return true;
+  if (!host.includes('.')) return true; // "nas", "localhost"
+  return PRIVATE_NAME.test(host) || extra.has(host);
+}
+
 function sendJson(res, status, body) {
   const buf = Buffer.from(JSON.stringify(body));
   res.writeHead(status, {
-    ...apiCors(),
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': buf.length,
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(buf);
 }
 
-function apiCors() {
-  // The browser extension (moz-extension:// / chrome-extension:// / safari-web-extension://)
-  // and the bookmarklet hand-off page call the API cross-origin.
+function apiCors(req) {
+  const { origin } = req.headers;
+  if (!origin || !EXTENSION_ORIGIN.test(origin)) return { Vary: 'Origin' };
   return {
-    'Access-Control-Allow-Origin': '*',
+    Vary: 'Origin',
+    'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Private-Network': 'true',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   };
+}
+
+function sameToken(given, expected) {
+  const digest = (v) => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(digest(given), digest(expected));
 }
 
 function readJson(req, limit = 512 * 1024) {
@@ -76,7 +113,7 @@ function readJson(req, limit = 512 * 1024) {
   });
 }
 
-function serveStatic(req, res, file) {
+function serveStatic(req, res, file, cache = 'no-cache') {
   const full = path.join(PUBLIC_DIR, file);
   if (!full.startsWith(PUBLIC_DIR)) return sendJson(res, 403, { error: 'forbidden' });
   fs.readFile(full, (err, data) => {
@@ -88,17 +125,30 @@ function serveStatic(req, res, file) {
     res.writeHead(200, {
       'Content-Type': STATIC_TYPES[path.extname(full)] || 'application/octet-stream',
       'Content-Length': data.length,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': cache,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY', // no click-jacking of the cast button
+      'Referrer-Policy': 'no-referrer',
     });
     res.end(req.method === 'HEAD' ? undefined : data);
   });
 }
 
+/**
+ * What the TV page needs when a token is set: eight digits, because they are typed
+ * with a remote control and stay visible in the living room. They only allow being
+ * a TV, and (scrypt) make a poor starting point for guessing the token.
+ */
+function receiverCode(token) {
+  const n = crypto.scryptSync(token, 'anycast-receiver', 6).readUIntBE(0, 6);
+  return String(n % 1e8).padStart(8, '0');
+}
+
 function createGateway(options = {}) {
   const port = Number(options.port ?? 8090);
   const token = options.token || null;
-  const addresses = ipv4Interfaces();
-  const defaultHost = options.advertiseHost || addresses[0]?.address || '127.0.0.1';
+  const tvCode = token && receiverCode(token);
+  const defaultHost = () => ipv4Interfaces()[0]?.address || '127.0.0.1';
 
   const relay = new Relay();
   const webHub = new WebReceiverHub();
@@ -108,29 +158,47 @@ function createGateway(options = {}) {
     mdns: options.discovery !== false,
     ssdpTargets: options.ssdpTargets || [],
   });
-  const casts = new CastManager({ devices, relay, port, defaultHost });
+  const casts = new CastManager({
+    devices,
+    relay,
+    port,
+    defaultHost,
+    advertise: options.advertiseHost,
+    watch: options.watch,
+    reencode: options.reencode !== false,
+  });
+  const extraHosts = new Set([os.hostname(), options.advertiseHost?.replace(/:\d+$/, ''), ...(options.allowHosts || [])].filter(Boolean).map((h) => h.toLowerCase()));
 
   const authorized = (req, url) => {
     if (!token) return true;
-    const h = req.headers.authorization || '';
-    return h === `Bearer ${token}` || url.searchParams.get('token') === token;
+    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+    // EventSource (the TV page) cannot set headers, hence the query parameter.
+    const given = bearer ? bearer[1] : url.searchParams.get('token') || '';
+    const isTv = url.pathname.startsWith('/api/receivers/');
+    return sameToken(given, token) || (isTv && sameToken(given.replace(/\s/g, ''), tvCode));
   };
 
   async function api(req, res, url, parts) {
     const route = `${req.method} /${parts.join('/')}`;
+    // Requiring JSON means a cross-site form or beacon cannot even get here.
+    const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'];
+    if (hasBody && !/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+      throw new CastError('BAD_JSON', '请求体必须是 application/json');
+    }
     const body = req.method === 'POST' ? await readJson(req) : {};
 
     if (route === 'GET /api/info') {
       return sendJson(res, 200, {
         name: 'AnyCast',
         version: VERSION,
-        addresses: addresses.map((a) => `http://${a.address}:${port}`),
+        addresses: ipv4Interfaces().map((a) => `http://${a.address}:${server.address()?.port ?? port}`),
         features: {
           ffmpeg: ffmpegAvailable(),
           ytdlp: tools.ytdlpAvailable(),
           headless: tools.headlessAvailable(),
         },
         auth: Boolean(token),
+        receiverCode: tvCode,
       });
     }
     if (route === 'GET /api/devices') return sendJson(res, 200, { devices: devices.list() });
@@ -144,11 +212,16 @@ function createGateway(options = {}) {
         const d = await devices.addDlna(String(body.location), { manual: true });
         return sendJson(res, 200, { device: d && { id: d.id, name: d.name, type: d.type } });
       }
-      if (body.type === 'chromecast' && body.host) {
-        const d = devices.addChromecast({ host: body.host, port: body.port, name: body.name, manual: true });
+      if (body.type === 'chromecast' && /^[\w.:-]{1,253}$/.test(body.host || '')) {
+        const chromecastPort = Number(body.port) || 8009;
+        const d = devices.addChromecast({ host: body.host, port: chromecastPort, name: body.name, manual: true });
         return sendJson(res, 200, { device: { id: d.id, name: d.name, type: d.type } });
       }
       throw new CastError('BAD_DEVICE', '需要 location（DLNA 描述地址）或 {type:"chromecast", host}');
+    }
+    if (route === 'POST /api/devices/remove') {
+      devices.remove(String(body.id), { force: true });
+      return sendJson(res, 200, { ok: true });
     }
     if (route === 'POST /api/extract') {
       const result = await extract(body);
@@ -165,6 +238,7 @@ function createGateway(options = {}) {
         return sendJson(res, 200, await casts.control(parts[2], body.action, body.value));
       }
     }
+    if (route === 'GET /api/receivers/check') return sendJson(res, 200, { ok: true }); // is the code right?
     if (route === 'GET /api/receivers/events') {
       webHub.connect(req, res, { id: url.searchParams.get('id'), name: url.searchParams.get('name') });
       return undefined;
@@ -188,8 +262,20 @@ function createGateway(options = {}) {
     // Raw (still percent-encoded) segments – the relay needs them verbatim.
     const parts = url.pathname.split('/').filter(Boolean);
     try {
+      const isApi = parts[0] === 'api';
+      if (!allowedHost(req, extraHosts)) {
+        sendJson(res, 403, { error: `不接受通过域名 ${req.headers.host} 访问，请用 IP 打开，或启动时加 --allow-host`, code: 'BAD_HOST' });
+        return;
+      }
+      if (isApi) {
+        if (!allowedOrigin(req)) {
+          sendJson(res, 403, { error: '其他网页不能调用网关', code: 'BAD_ORIGIN' });
+          return;
+        }
+        for (const [k, v] of Object.entries(apiCors(req))) res.setHeader(k, v);
+      }
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, { ...apiCors(), ...corsHeaders(), 'Access-Control-Max-Age': '600' });
+        res.writeHead(204, { ...(isApi ? {} : corsHeaders()), 'Access-Control-Max-Age': '600' });
         res.end();
         return;
       }
@@ -199,15 +285,16 @@ function createGateway(options = {}) {
       }
       if (parts[0] === 't' && parts[1]) {
         const s = casts.sessions.get(parts[1]);
-        if (!s || !s.transcodeInputs) {
+        if (!s || !s.job) {
           res.writeHead(404);
           res.end();
           return;
         }
-        serveTranscode(req, res, { inputs: s.transcodeInputs }, Number(url.searchParams.get('ss')) || 0);
+        s.lastActivity = Date.now();
+        serveTranscode(req, res, s.job, Math.max(0, Number(url.searchParams.get('ss')) || 0));
         return;
       }
-      if (parts[0] === 'api') {
+      if (isApi) {
         if (!authorized(req, url)) return sendJson(res, 401, { error: '需要访问令牌', code: 'UNAUTHORIZED' });
         await api(req, res, url, parts);
         return;
@@ -220,6 +307,9 @@ function createGateway(options = {}) {
       if (parts.length === 0) return serveStatic(req, res, 'index.html');
       if (parts[0] === 'tv') return serveStatic(req, res, 'receiver.html');
       if (parts[0] === 'static' && parts.length === 2) return serveStatic(req, res, parts[1]);
+      if (parts[0] === 'static' && parts[1] === 'vendor' && parts.length === 3) {
+        return serveStatic(req, res, `vendor/${parts[2]}`, 'public, max-age=31536000, immutable'); // versioned names
+      }
       if (parts[0] === 'manifest.webmanifest') return serveStatic(req, res, 'manifest.webmanifest');
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not found');
@@ -235,6 +325,7 @@ function createGateway(options = {}) {
 
   return {
     server,
+    receiverCode: tvCode,
     relay,
     devices,
     casts,
@@ -246,13 +337,16 @@ function createGateway(options = {}) {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(port, host, () => {
-          if (port === 0) casts.port = server.address().port;
+          const bound = server.address();
+          casts.port = bound.port;
+          if (!/^(?:0\.0\.0\.0|::)$/.test(bound.address)) casts.localHost = bound.address;
           if (options.discovery !== false) devices.start();
           resolve(server.address());
         });
       });
     },
     async close() {
+      casts.close();
       devices.stop();
       relay.close();
       server.closeAllConnections?.();

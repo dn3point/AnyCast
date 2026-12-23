@@ -179,8 +179,8 @@ test('extract: validates client-side candidates (bookmarklet hand-off) and drops
   });
   assert.deepEqual(
     r.body.candidates.map((c) => c.url),
-    [`${origin.base}/hls/master.m3u8`, `${origin.base}/hls/720/index.m3u8`],
-    'master ranked above variant; 404 removed',
+    [`${origin.base}/hls/master.m3u8`],
+    '404 removed; a quality level of the master is not a video of its own',
   );
 });
 

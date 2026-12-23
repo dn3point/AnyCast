@@ -113,10 +113,7 @@ class CastConnection extends EventEmitter {
         resolve();
       });
       socket.once('timeout', () => socket.destroy(new Error('Cast connect timeout')));
-      socket.once('error', (err) => {
-        reject(err);
-        this.emit('close', err);
-      });
+      socket.on('error', reject); // 'close' follows
       socket.on('close', () => this.emit('close'));
       socket.on('data', (chunk) => this.onData(chunk));
       this.socket = socket;
@@ -177,7 +174,9 @@ class ChromecastRenderer {
       clearInterval(this.heartbeat);
       for (const p of this.pending.values()) p.reject(new Error('Cast connection closed'));
       this.pending.clear();
-      if (this.conn === conn) this.conn = null;
+      if (this.conn !== conn) return;
+      this.conn = null;
+      this.forgetApp();
     });
     conn.send('receiver-0', NS.connection, { type: 'CONNECT' });
     this.heartbeat = setInterval(() => {
@@ -203,13 +202,16 @@ class ChromecastRenderer {
     if (data.type === 'RECEIVER_STATUS' && data.status && data.status.volume) {
       this.volume = Math.round((data.status.volume.level ?? 0) * 100);
     }
+    if (data.type === 'RECEIVER_STATUS' && data.status && this.transportId) {
+      // Someone started another app (YouTube, Netflix): ours is gone.
+      const apps = data.status.applications || [];
+      if (!apps.some((a) => a.transportId === this.transportId)) this.forgetApp();
+    }
     if (data.type === 'MEDIA_STATUS' && Array.isArray(data.status) && data.status[0]) {
       this.lastMediaStatus = data.status[0];
       this.mediaSessionId = data.status[0].mediaSessionId;
     }
-    if (msg.namespace === NS.connection && data.type === 'CLOSE' && msg.sourceId === this.transportId) {
-      this.transportId = null;
-    }
+    if (msg.namespace === NS.connection && data.type === 'CLOSE' && msg.sourceId === this.transportId) this.forgetApp();
     const p = data.requestId && this.pending.get(data.requestId);
     if (p) {
       this.pending.delete(data.requestId);
@@ -239,26 +241,40 @@ class ChromecastRenderer {
     });
   }
 
-  async ensureApp() {
+  forgetApp() {
+    this.transportId = null;
+    this.mediaSessionId = null;
+    // Keep the reason of a failure, but not a stale "playing".
+    if (this.lastMediaStatus?.idleReason !== 'ERROR') this.lastMediaStatus = null;
+  }
+
+  /**
+   * Connect to our receiver app. Only load() may launch it: launching replaces
+   * whatever is on the screen, and a status poll must not end someone's film.
+   */
+  async ensureApp({ launch = false } = {}) {
+    await this.ensureConnected();
     if (this.transportId) return this.transportId;
-    let status = await this.request('receiver-0', NS.receiver, { type: 'GET_STATUS' });
-    let app = (status.status?.applications || []).find((a) => a.appId === DEFAULT_MEDIA_RECEIVER);
-    if (!app) {
-      status = await this.request('receiver-0', NS.receiver, { type: 'LAUNCH', appId: DEFAULT_MEDIA_RECEIVER }, 20000);
-      app = (status.status?.applications || []).find((a) => a.appId === DEFAULT_MEDIA_RECEIVER);
-    }
+    const running = (r) => (r.status?.applications || []).find((a) => a.appId === DEFAULT_MEDIA_RECEIVER);
+    let app = running(await this.request('receiver-0', NS.receiver, { type: 'GET_STATUS' }));
+    if (!app && !launch) return null;
+    if (!app) app = running(await this.request('receiver-0', NS.receiver, { type: 'LAUNCH', appId: DEFAULT_MEDIA_RECEIVER }, 20000));
     if (!app) throw new Error('Default Media Receiver failed to launch');
     this.transportId = app.transportId;
     this.conn.send(this.transportId, NS.connection, { type: 'CONNECT' });
     return this.transportId;
   }
 
-  async mediaRequest(payload, timeout) {
-    const transportId = await this.ensureApp();
+  async mediaRequest(payload, { timeout, launch } = {}) {
+    const transportId = await this.ensureApp({ launch });
+    if (!transportId) throw new Error('电视上已经不是 AnyCast 在播放');
     return this.request(transportId, NS.media, payload, timeout);
   }
 
-  async load({ url, mime, title, live = false, poster }) {
+  async load({ url, mime, title, live = false, poster, fmp4 = false }) {
+    // Forget the previous video: its error must not be taken for this one's.
+    this.lastMediaStatus = null;
+    this.mediaSessionId = null;
     const res = await this.mediaRequest(
       {
         type: 'LOAD',
@@ -269,19 +285,23 @@ class ChromecastRenderer {
           contentUrl: url,
           contentType: mime,
           streamType: live ? 'LIVE' : 'BUFFERED',
+          // The receiver assumes MPEG-TS segments unless told otherwise.
+          ...(fmp4 && /mpegurl/i.test(mime) ? { hlsSegmentFormat: 'fmp4', hlsVideoSegmentFormat: 'fmp4' } : {}),
           metadata: { metadataType: 0, title: title || 'AnyCast', images: poster ? [{ url: poster }] : [] },
         },
       },
-      30000,
+      { timeout: 30000, launch: true },
     );
     if (res.type !== 'MEDIA_STATUS') {
-      throw new Error(`Chromecast refused media: ${res.type}${res.reason ? ` (${res.reason})` : ''}`);
+      const err = new Error(`Chromecast refused media: ${res.type}${res.reason ? ` (${res.reason})` : ''}`);
+      err.refused = true;
+      throw err;
     }
   }
 
   async mediaCommand(type, extra = {}) {
     if (!this.mediaSessionId) await this.getStatus();
-    if (!this.mediaSessionId) throw new Error('Nothing is playing on this Chromecast');
+    if (!this.mediaSessionId) throw new Error('电视上已经没有这次投屏的视频了');
     return this.mediaRequest({ type, mediaSessionId: this.mediaSessionId, ...extra });
   }
 
@@ -310,9 +330,11 @@ class ChromecastRenderer {
 
   async getStatus() {
     try {
-      const res = await this.mediaRequest({ type: 'GET_STATUS' }, 5000);
-      const s = (res.status || [])[0] || this.lastMediaStatus;
-      if (!s) return { state: 'idle', position: null, duration: null, volume: this.volume };
+      const failed = this.lastMediaStatus?.idleReason === 'ERROR' ? this.lastMediaStatus : null;
+      const transportId = await this.ensureApp();
+      const res = transportId && (await this.request(transportId, NS.media, { type: 'GET_STATUS' }, 5000));
+      const s = res?.status?.[0] || failed;
+      if (!s) return { state: 'stopped', position: null, duration: null, volume: this.volume };
       const map = { PLAYING: 'playing', PAUSED: 'paused', BUFFERING: 'loading', IDLE: 'stopped' };
       return {
         state: map[s.playerState] || String(s.playerState || 'unknown').toLowerCase(),

@@ -21,17 +21,19 @@ function selfSignedCert() {
 }
 
 function startFakeChromecast() {
-  const state = { loaded: null, playerState: 'IDLE', volume: 0.5, fetch: null, messages: [] };
+  const state = { app: null, loaded: null, playerState: 'IDLE', volume: 0.5, fetch: null, messages: [] };
+  const sockets = new Set();
   const server = tls.createServer(selfSignedCert(), (socket) => {
     let buf = Buffer.alloc(0);
-    let appRunning = false;
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
     const send = (src, dst, ns, payload) => socket.write(encodeCastMessage({ sourceId: src, destinationId: dst, namespace: ns, payload }));
     const receiverStatus = (requestId) => ({
       type: 'RECEIVER_STATUS',
       requestId,
       status: {
         volume: { level: state.volume, muted: false },
-        applications: appRunning ? [{ appId: DEFAULT_MEDIA_RECEIVER, sessionId: 'sess-1', transportId: 'web-7', displayName: 'Default Media Receiver' }] : [],
+        applications: state.app ? [{ appId: state.app, sessionId: 'sess-1', transportId: state.app === DEFAULT_MEDIA_RECEIVER ? 'web-7' : 'web-8' }] : [],
       },
     });
     const mediaStatus = (requestId) => ({
@@ -51,13 +53,14 @@ function startFakeChromecast() {
         if (msg.namespace === NS.heartbeat && data.type === 'PING') reply({ type: 'PONG' });
         else if (msg.namespace === NS.receiver && data.type === 'GET_STATUS') reply(receiverStatus(data.requestId));
         else if (msg.namespace === NS.receiver && data.type === 'LAUNCH') {
-          appRunning = true;
+          state.app = data.appId;
+          state.loaded = null;
           reply(receiverStatus(data.requestId));
         } else if (msg.namespace === NS.receiver && data.type === 'SET_VOLUME') {
           state.volume = data.volume.level;
           reply(receiverStatus(data.requestId));
         } else if (msg.namespace === NS.media) {
-          if (msg.destinationId !== 'web-7') continue;
+          if (msg.destinationId !== 'web-7' || state.app !== DEFAULT_MEDIA_RECEIVER) continue;
           if (data.type === 'LOAD') {
             state.loaded = data.media;
             // Fetch like the receiver: cross-origin, so CORS must be present for manifests.
@@ -91,6 +94,13 @@ function startFakeChromecast() {
       resolve({
         port: server.address().port,
         state,
+        /** Somebody starts another app: the device closes our channel. */
+        switchApp(name) {
+          state.app = name;
+          for (const s of sockets) {
+            s.write(encodeCastMessage({ sourceId: 'web-7', destinationId: '*', namespace: NS.connection, payload: { type: 'CLOSE' } }));
+          }
+        },
         close: () => new Promise((r) => server.close(() => r())),
         server,
       });

@@ -5,7 +5,7 @@ const { createGateway } = require('../src/server');
 const log = require('../src/util/log');
 const { ffmpegAvailable } = require('../src/transcode');
 const tools = require('../src/extract/tools');
-const { ipv4Interfaces } = require('../src/discovery/ssdp');
+const { ipv4Interfaces } = require('../src/discovery/interfaces');
 
 const HELP = `AnyCast 网关 —— 把手机网页里的视频投到局域网电视
 
@@ -13,8 +13,10 @@ const HELP = `AnyCast 网关 —— 把手机网页里的视频投到局域网�
 
   -p, --port <n>          监听端口（默认 8090，或环境变量 ANYCAST_PORT）
       --host <ip>         监听地址（默认 0.0.0.0）
-      --advertise <ip>    告诉电视用哪个 IP 访问网关（默认自动按子网匹配）
+      --advertise <h[:p]> 电视用哪个地址访问网关（Docker / 多网卡时指定；默认自动判断）
       --token <secret>    为 /api 启用访问令牌（或 ANYCAST_TOKEN）
+      --allow-host <name> 允许通过这个域名访问网关（反向代理时用，可重复）
+      --no-reencode       禁止重新编码视频（网关性能弱时用；仍会做不耗 CPU 的转封装）
       --no-discovery      关闭 SSDP / mDNS 自动发现
       --ssdp-target <h:p> 额外的单播 SSDP 目标（容器 / VPN 中没有组播时使用，可重复）
       --log <level>       debug | info | warn | error
@@ -26,6 +28,7 @@ function parseArgs(argv) {
     port: Number(process.env.ANYCAST_PORT || 8090),
     token: process.env.ANYCAST_TOKEN || null,
     ssdpTargets: [],
+    allowHosts: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -43,6 +46,12 @@ function parseArgs(argv) {
         break;
       case '--token':
         opts.token = next();
+        break;
+      case '--allow-host':
+        opts.allowHosts.push(next());
+        break;
+      case '--no-reencode':
+        opts.reencode = false;
         break;
       case '--no-discovery':
         opts.discovery = false;
@@ -75,7 +84,7 @@ async function main() {
   console.log('\n  AnyCast 网关已启动');
   console.log(`  手机打开:      ${urls[0]}`);
   for (const u of urls.slice(1)) console.log(`                 ${u}`);
-  console.log(`  电视浏览器接收端: ${urls[0]}/tv`);
+  console.log(`  电视浏览器接收端: ${urls[0]}/tv${gw.receiverCode ? `  （配对码 ${gw.receiverCode}）` : ''}`);
   console.log(
     `  可选组件:      ffmpeg ${ffmpegAvailable() ? '✓' : '✗'}  yt-dlp ${tools.ytdlpAvailable() ? '✓' : '✗'}  headless ${tools.headlessAvailable() ? '✓' : '✗'}`,
   );

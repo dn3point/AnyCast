@@ -79,7 +79,13 @@ const hms = (s) => {
 };
 
 /** Fetch like a TV media player and validate what comes back. */
-async function simulatePlayback(uri, log) {
+async function simulatePlayback(uri, log, { plays = ['hls', 'mp4', 'ts'] } = {}) {
+  const result = await fetchLikeATv(uri, log);
+  if (result.ok && !plays.includes(result.kind)) return { ok: false, error: `this TV cannot decode ${result.kind}` };
+  return result;
+}
+
+async function fetchLikeATv(uri, log) {
   const get = async (url, extra = {}) => {
     const res = await request(url, { headers: { ...TV_HEADERS, ...extra }, timeout: 10000 });
     log.push({ url, status: res.status, type: res.headers['content-type'] || '' });
@@ -165,10 +171,12 @@ function startFakeTv({
   ssdp = false,
   ssdpPort = 1900,
   sinkProtocols = DEFAULT_SINK,
+  udn = `uuid:${crypto.randomUUID()}`,
+  plays = ['hls', 'mp4', 'ts'],
+  isolated = false, // accepts commands but cannot reach the media (guest Wi-Fi)
   quiet = true,
 } = {}) {
   const ev = new EventEmitter();
-  const udn = `uuid:${crypto.randomUUID()}`;
   const state = {
     uri: null,
     meta: null,
@@ -177,6 +185,7 @@ function startFakeTv({
     volume: 30,
     lastPlayback: null,
     fetched: [],
+    history: [],
     actions: [],
   };
   const say = (...a) => !quiet && console.log('[fake-tv]', ...a);
@@ -223,11 +232,12 @@ function startFakeTv({
           const log = [];
           state.fetched = log;
           try {
-            state.lastPlayback = await simulatePlayback(state.uri, log);
+            state.lastPlayback = isolated ? { ok: false, error: 'network unreachable' } : await simulatePlayback(state.uri, log, { plays });
           } catch (err) {
             state.lastPlayback = { ok: false, error: err.message };
           }
           state.transport = state.lastPlayback.ok ? 'PLAYING' : 'STOPPED';
+          state.history.push({ uri: state.uri, ...state.lastPlayback });
           say('playback', JSON.stringify(state.lastPlayback));
           ev.emit('playback', state.lastPlayback);
           return undefined;

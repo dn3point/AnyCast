@@ -58,6 +58,13 @@
 
   var KIND = { hls: 'HLS', dash: 'DASH', progressive: '视频文件' };
 
+  function badgeFor(it) {
+    if (it.drm) return 'DRM';
+    if (it.audioUrl) return '音视频分离';
+    if (it.silent) return '无声音';
+    return (KIND[it.kind] || it.kind) + (it.live ? ' 直播' : '');
+  }
+
   function renderMedia() {
     var box = $('media');
     box.innerHTML = '';
@@ -70,11 +77,11 @@
     items.forEach(function (it, i) {
       var meta = shortUrl(it.url);
       if (it.size && it.kind === 'progressive') meta += ' · ' + (it.size / 1048576).toFixed(1) + ' MB';
-      if (it.headers && Object.keys(it.headers).length) meta += ' · 已捕获请求头';
+      if (it.variants) meta += ' · ' + it.variants + ' 种清晰度';
       box.appendChild(radio({
-        name: (page && page.title) || '视频 ' + (i + 1),
+        name: it.earlier ? '之前播放的视频' : (page && page.title) || '视频 ' + (i + 1),
         meta: meta,
-        badge: KIND[it.kind] || it.kind,
+        badge: badgeFor(it),
         checked: i === picked,
         onSelect: function () { picked = i; renderMedia(); updateCast(); },
       }));
@@ -109,7 +116,7 @@
   }
 
   function updateCast() {
-    $('cast').disabled = !(deviceId && items[picked] && !(page && page.drm));
+    $('cast').disabled = !(deviceId && items[picked] && !items[picked].drm);
   }
 
   function loadDevices() {
@@ -131,36 +138,127 @@
     }).catch(function () { return ''; });
   }
 
+  /** Everything the gateway needs to ask for this URL the way the page did. */
+  function withContext(it) {
+    var headers = Object.assign({}, it.headers || {});
+    // Captured headers are exact: some sites send no Referer on purpose.
+    var noReferer = it.noReferer || Boolean(it.headers && !it.headers.referer);
+    if (!headers.referer && !noReferer) headers.referer = it.frameUrl || undefined;
+    if (!headers['user-agent']) headers['user-agent'] = navigator.userAgent;
+    // HttpOnly login cookies are invisible to page scripts but available here.
+    return (headers.cookie ? Promise.resolve(headers.cookie) : cookieHeaderFor(it.url)).then(function (cookie) {
+      if (cookie) headers.cookie = cookie;
+      return Object.assign({}, it, { headers: headers, noReferer: noReferer });
+    });
+  }
+
+  function fromGateway(c) {
+    return {
+      url: c.url, audioUrl: c.audioUrl, audioHeaders: c.audioHeaders, kind: c.kind, mime: c.mime, headers: c.headers,
+      noReferer: c.noReferer, how: c.how || 'gateway', size: c.length, drm: c.drm, live: c.live, silent: c.silent, variants: c.variants,
+    };
+  }
+
+  /**
+   * The list from the browser is raw: dead links, single tracks, encrypted
+   * streams. The gateway looks at each one, drops what cannot be played and
+   * joins separate picture and sound.
+   */
+  function verify() {
+    if (!settings.gateway || !items.length) return Promise.resolve();
+    var before = items;
+    return Promise.all(items.slice(0, 16).map(withContext)).then(function (list) {
+      return gatewayFetch(settings, 'POST', '/api/extract', {
+        url: page && page.page,
+        verifyOnly: true,
+        candidates: list.map(function (i) { return { url: i.url, headers: i.headers, noReferer: i.noReferer, how: i.how }; }),
+      });
+    }).then(function (r) {
+      // Nothing confirmed (one-time links, say): keep the raw list, casting may still work.
+      if (!r.candidates.length || items !== before) return;
+      var earlier = {};
+      before.forEach(function (i) { if (i.earlier) earlier[i.url] = true; });
+      items = r.candidates.map(function (c) { return Object.assign(fromGateway(c), { earlier: earlier[c.url] }); });
+      items.sort(function (a, b) { return Boolean(a.earlier) - Boolean(b.earlier); }); // what is on screen first
+      picked = items.findIndex(function (i) { return !i.drm; });
+      renderMedia();
+    }).catch(function () { /* the device list reports connection problems */ });
+  }
+
+  function modeName(s) {
+    if (s.mode === 'transcode' && s.reencode) return '重新编码';
+    return { direct: '直连', proxy: '网关代理', transcode: '转封装' }[s.mode] || s.mode;
+  }
+
+  function showSession(s) {
+    session = s;
+    $('now').hidden = false;
+    $('nowText').textContent = (s.title || '网页视频') + ' → ' + s.deviceName;
+    $('openGateway').href = settings.gateway.replace(/\/+$/, '') + '/#s=' + s.id +
+      (settings.token ? '&token=' + encodeURIComponent(settings.token) : '');
+  }
+
+  /** The panel closes with every tap beside it; the film goes on and needs its controls back. */
+  function resume() {
+    return gatewayFetch(settings, 'GET', '/api/sessions').then(function (r) {
+      return firstLive((r.sessions || []).reverse());
+    }).then(function (s) {
+      if (s && !session) showSession(s);
+    }).catch(function () {});
+  }
+
+  /** The gateway also lists films that somebody ended with the TV's own remote. */
+  function firstLive(list) {
+    var s = list.shift();
+    if (!s) return Promise.resolve(null);
+    return gatewayFetch(settings, 'GET', '/api/sessions/' + s.id).then(function (r) {
+      return /^(playing|paused|loading)$/.test(r.status.state) ? r : firstLive(list);
+    }, function () { return firstLive(list); });
+  }
+
+  /** "Accepted" is not "playing": follow the gateway until it knows. */
+  function follow(id) {
+    if (!session || session.id !== id) return;
+    gatewayFetch(settings, 'GET', '/api/sessions/' + id).then(function (r) {
+      if (!session || session.id !== id) return;
+      session = r;
+      var tried = (r.attempts || []).map(modeName).join('、');
+      if (r.phase === 'starting') {
+        msg(tried ? tried + '没有成功，改用' + modeName(r) + '重试…' : '已交给「' + r.deviceName + '」，正在确认是否播放…');
+        setTimeout(function () { follow(id); }, 1000);
+      } else if (r.phase === 'failed') {
+        msg('投屏失败：' + (r.problem || '电视没有播放'), true);
+      } else {
+        msg((r.phase === 'playing' ? '正在「' + r.deviceName + '」播放' : '已投到「' + r.deviceName + '」，请看一眼电视是否在播放') + '（' + modeName(r) + '）');
+      }
+    }).catch(function (e) { msg(e.message, true); });
+  }
+
   function cast() {
     var it = items[picked];
     if (!it) return;
     $('cast').disabled = true;
     msg('正在投屏…');
-    var headers = Object.assign({}, it.headers || {});
-    if (!headers.referer) headers.referer = it.frameUrl || (page && page.page) || undefined;
-    if (!headers['user-agent']) headers['user-agent'] = navigator.userAgent;
-    // HttpOnly login cookies are invisible to page scripts but available here.
-    (headers.cookie ? Promise.resolve(headers.cookie) : cookieHeaderFor(it.url)).then(function (cookie) {
-      if (cookie) headers.cookie = cookie;
+    withContext(it).then(function (full) {
       return gatewayFetch(settings, 'POST', '/api/cast', {
         deviceId: deviceId,
         mode: $('mode').value,
         media: {
-          url: it.url,
-          kind: it.kind,
-          mime: it.mime || undefined,
-          headers: headers,
+          url: full.url,
+          audioUrl: full.audioUrl,
+          audioHeaders: full.audioHeaders,
+          kind: full.kind,
+          mime: full.mime || undefined,
+          headers: full.headers,
+          hostHeaders: page && page.hosts,
+          noReferer: full.noReferer,
           title: page && page.title,
           pageUrl: page && page.page,
         },
       });
     }).then(function (r) {
-      session = r.session;
-      var mode = { direct: '直连', proxy: '网关代理', transcode: '转封装' }[session.mode] || session.mode;
-      msg('已投到「' + session.deviceName + '」（' + mode + '）');
-      $('now').hidden = false;
-      $('nowText').textContent = (session.title || '网页视频') + ' → ' + session.deviceName;
-      $('openGateway').href = settings.gateway.replace(/\/+$/, '') + '/';
+      showSession(r.session);
+      follow(session.id);
     }).catch(function (e) {
       msg(e.message, true);
     }).then(updateCast);
@@ -169,23 +267,24 @@
   function deepExtract() {
     if (!page || !page.page) return;
     $('deep').disabled = true;
-    msg('网关正在解析网页（最长约 30 秒）…');
-    cookieHeaderFor(page.page).then(function (cookie) {
+    msg('网关正在解析网页（最长约 1 分钟）…');
+    // Together with what the browser saw, and not stopping at the first find: the
+    // user presses this because the film is not in the list yet.
+    Promise.all([cookieHeaderFor(page.page), Promise.all(items.slice(0, 16).map(withContext))]).then(function (r) {
       return gatewayFetch(settings, 'POST', '/api/extract', {
         url: page.page,
-        cookie: cookie || undefined,
+        cookie: r[0] || undefined,
         userAgent: navigator.userAgent,
-        candidates: items.map(function (i) { return { url: i.url, headers: i.headers, how: i.how }; }),
+        thorough: true,
+        candidates: r[1].map(function (i) { return { url: i.url, headers: i.headers, noReferer: i.noReferer, how: i.how }; }),
       });
     }).then(function (r) {
       if (!r.candidates.length) {
         msg(r.drm ? '该网页使用 DRM 版权保护，无法投屏' : '网关也没有找到视频', true);
         return;
       }
-      items = r.candidates.map(function (c) {
-        return { url: c.url, kind: c.kind, mime: c.mime, headers: c.headers, how: c.how || 'gateway', size: c.length };
-      });
-      picked = 0;
+      items = r.candidates.map(fromGateway);
+      picked = items.findIndex(function (i) { return !i.drm; });
       msg('网关找到 ' + items.length + ' 个视频');
       renderMedia();
     }).catch(function (e) { msg(e.message, true); }).then(function () { $('deep').disabled = false; });
@@ -219,10 +318,10 @@
       $('page').textContent = page.title || page.page || '';
       if (page.drm) {
         $('drm').hidden = false;
-        $('drm').textContent = '该网页使用了 ' + page.drm + ' DRM 加密播放，第三方无法投屏，请使用官方 App。';
+        $('drm').textContent = '这个网页正在用 ' + page.drm + ' DRM 播放加密视频，这类视频第三方无法投屏，请使用官方 App。页面上未加密的视频仍可以投。';
       }
       renderMedia();
-      if (settings.gateway) loadDevices();
+      if (settings.gateway) { loadDevices(); verify(); resume(); }
     }).catch(function (e) { msg(e.message, true); });
   }
 

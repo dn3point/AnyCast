@@ -6,6 +6,9 @@
   "description": "抓取网页里的真实视频流（含防盗链所需的 Referer/Cookie），一键投到同一局域网的智能电视。",
   "permissions": ["storage", "webRequest", "cookies", "tabs"],
   "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
   "background": {
     "service_worker": "background.js",
     "scripts": ["background.js"]

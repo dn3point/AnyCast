@@ -1,177 +1,268 @@
 # AnyCast 设计文档：让手机上任意网页视频都能投到电视
 
+> 状态：第二版设计，与本仓库代码一致。所有结论来自模拟设备和真实 Chromium / ffmpeg 上的测试，**还没有在真实电视和手机上验证过**，见 §11。
+
 ## 1. 问题：为什么“不是所有视频都能投屏”
 
-手机浏览器自带的投屏（Chrome 的 Cast、Safari 的 AirPlay、各家浏览器的“DLNA 投屏”）本质上都只做一件事：**把一个视频 URL 交给电视，让电视自己去下载播放**。电视的播放器是一个“傻”HTTP 客户端，于是出现了下面这些失败原因：
+手机浏览器自带的投屏（Chrome 的 Cast、Safari 的 AirPlay、各家浏览器的“DLNA 投屏”）大多只做一件事：**把一个视频 URL 交给电视，让电视自己去下载播放**。电视的播放器是一个“傻”HTTP 客户端，于是出现下面这些失败：
 
 | # | 失败原因 | 现象 | 常见于 |
 |---|---------|------|--------|
-| 1 | **拿不到真实地址**：`<video>` 的 src 是 `blob:`（MSE 播放），真实的 m3u8/mpd 藏在 JS 请求里 | 浏览器根本不显示投屏按钮 | 几乎所有视频网站（hls.js / dash.js / 各家自研播放器） |
-| 2 | **防盗链**：CDN 校验 `Referer` / `Cookie` / `Origin` / 自定义 token 头 | 电视报“无法播放”，实际是 403 | 视频网站、会员内容、网盘 |
-| 3 | **跨域（CORS）**：Chromecast 默认接收器用 MSE 拉 HLS/DASH，CDN 不给 `Access-Control-Allow-Origin` | Chromecast 黑屏/加载失败 | 投到 Chromecast / Google TV |
-| 4 | **格式不支持**：DASH、音视频分离（B 站等）、FLV、fMP4 HLS、HEVC… | 只有声音/只有画面/直接失败 | 老电视、廉价盒子 |
-| 5 | **伪装切片**：TS 切片前面拼一段 PNG/JPG 文件头逃避 CDN 审查 | 网页能播（hls.js 容错），电视花屏或失败 | 各类聚合站 |
-| 6 | **链接有时效 / 绑定会话** | 解析出来的地址过一会就失效 | 签名 URL |
-| 7 | **DRM**（Widevine / FairPlay / PlayReady） | 无法播放 | 正版流媒体（奈飞、爱优腾的会员片源等） |
+| 1 | **拿不到真实地址**：`<video>` 的 src 是 `blob:`（MSE 播放），真实的 m3u8/mpd 藏在 JS 请求里 | 浏览器不显示投屏按钮 | 用 hls.js / dash.js / 自研播放器的网站 |
+| 2 | **防盗链**：CDN 校验 `Referer` / `Cookie` / `Origin` / token 头 | 电视报“无法播放”，实际是 403，或者 200 加一个网页 | 视频网站、会员内容、网盘 |
+| 3 | **跨域（CORS）**：Chromecast 接收器用 MSE 拉 HLS/DASH，CDN 不给 `Access-Control-Allow-Origin` | 黑屏、加载失败 | Chromecast / Google TV |
+| 4 | **格式或编码不支持**：DASH、音视频分离、FLV、VP9/AV1/HEVC… | 只有声音、只有画面、直接失败 | 老电视、廉价盒子 |
+| 5 | **伪装切片**：TS 切片前面拼了一段图片文件头 | 网页能播，电视花屏或失败 | 聚合站 |
+| 6 | **链接有时效、会换**：签名 URL、播放中途下发的 Cookie、几小时后断开的长连接 | 开头能播，过一会儿断掉 | 签名 CDN |
+| 7 | **HTTPS**：老电视没有新的 TLS 或根证书 | 电视接受指令后没有画面 | DLNA 电视 |
+| 8 | **DRM**（Widevine / FairPlay / PlayReady） | 无法播放 | 正版流媒体的会员片源 |
 
-1–6 都是**“缺少浏览器上下文”**的问题：浏览器能播是因为它带着 Cookie、Referer、能跑 JS、能处理 CORS 和容错；电视没有这些。7 是法律和技术上都不能绕过的版权保护，AnyCast **明确不支持**，会直接提示用户使用官方 App 投屏。
+1–7 都是电视**缺少浏览器的上下文和能力**。8 是版权保护，AnyCast **不支持也不绕过**，会直接提示用官方 App 投屏。
 
 ## 2. 思路
 
-> **在浏览器里拿到真实视频地址 + 当时的请求上下文，再让一个局域网“网关”替电视去拉流。**
+> **在浏览器里拿到真实视频地址和当时的请求上下文，再让局域网里的“网关”替电视去拉流，并且一直盯到电视真的播出来为止。**
 
-- **嗅探层（手机端）**：浏览器扩展 / 书签脚本，在网页里拦截播放器的网络请求，得到 m3u8/mpd/mp4 的真实地址以及浏览器发送时带的 Referer、Cookie、UA、Authorization 等请求头。
-- **网关层（局域网）**：一个零依赖的 Node.js 服务，负责：
-  - 发现电视（SSDP → DLNA，mDNS → Chromecast，以及电视浏览器接收端）；
-  - **中继代理（relay）**：电视只访问网关，网关用浏览器的上下文去请求源站，并把 m3u8/mpd 里的每一个地址改写成网关地址，顺便加上 CORS 头、修正 Content-Type、剥掉伪装切片的图片头；
-  - **转封装（可选，ffmpeg）**：把 DASH、音视频分离、FLV 等格式实时 remux 成一条 MPEG-TS 流（只复制不重编码，树莓派也能跑）；
-  - 控制电视播放（DLNA AVTransport / Cast V2 协议）。
-- **决策**：每次投屏自动选择代价最小、又一定能播的方式：**直连 → 代理 → 转封装**。
+四条设计原则：
+
+1. **上下文来自真实的浏览器**，不靠猜。扩展抓到什么请求头，网关就回放什么；连“没有 Referer”也照样保留。
+2. **“电视接受了指令”不等于“正在播放”**。电视对 `SetAVTransportURI` 回 200 之后才会发现自己取不到或解不了，所以投屏是闭环：看电视报告的状态，也看它实际下载了多少，不行就自动换下一种方式。
+3. **凭据只去它该去的地方**。网站 A 的登录 Cookie 不发给网页上的广告、第三方 iframe 或别家 CDN。
+4. **网页内容不可信**。网页、播放列表和电视描述都可能是恶意的，不能借网关去碰内网，也不能让网关卡死或崩溃。
 
 ## 3. 架构
 
 ```
-           手机                                   局域网                               电视
-┌──────────────────────────┐          ┌─────────────────────────────────┐        ┌──────────────────┐
-│ 任意视频网页              │          │ AnyCast 网关 (Node.js, :8090)    │        │ DLNA 渲染器       │
-│  ├ 扩展 sniffer.js       │  POST    │  ├ /api        REST API          │  SOAP  │ (几乎所有智能电视) │
-│  │  (fetch/XHR/MSE/EME)  │ /api/cast│  ├ discovery   SSDP + mDNS       │──────▶ ├──────────────────┤
-│  ├ 扩展 background.js    │ ───────▶ │  ├ renderers   DLNA/Cast/Web     │ CASTV2 │ Chromecast /     │
-│  │  (webRequest+请求头)   │          │  ├ cast.js     直连/代理/转封装决策│──────▶ │ Google TV        │
-│  └ 或 书签脚本 / 粘贴链接 │          │  ├ /r  relay   带上下文中继+改写   │ ◀───── ├──────────────────┤
-│                          │          │  ├ /t  ffmpeg  remux → MPEG-TS   │  HTTP  │ 电视浏览器 /tv    │
-│ 手机遥控页 (网关提供)      │ ◀──────▶ │  └ /tv         电视浏览器接收端    │  拉流  │ (SSE + hls.js)   │
-└──────────────────────────┘          └───────────────┬─────────────────┘        └──────────────────┘
+           手机                                   局域网                                电视
+┌──────────────────────────┐          ┌──────────────────────────────────┐        ┌──────────────────┐
+│ 任意视频网页              │          │ AnyCast 网关 (Node.js, :8090)     │        │ DLNA 电视         │
+│  ├ 扩展 sniffer.js       │  POST    │  ├ /api        REST API           │  SOAP  │                  │
+│  │  (fetch/XHR/MSE/EME)  │ /api/cast│  ├ discovery   SSDP + mDNS        │──────▶ ├──────────────────┤
+│  ├ 扩展 background.js    │ ───────▶ │  ├ renderers   DLNA/Cast/Web      │ CASTV2 │ Chromecast /     │
+│  │  (webRequest+请求头)   │          │  ├ cast.js     决策 + 看门狗        │──────▶ │ Google TV        │
+│  └ 或 书签脚本 / 粘贴链接 │          │  ├ /r  relay   带上下文中继+改写    │ ◀───── ├──────────────────┤
+│                          │          │  ├ /t  ffmpeg  转封装 / 重新编码     │  HTTP  │ 电视浏览器 /tv    │
+│ 手机遥控页 (网关提供)      │ ◀──────▶ │  └ /tv         电视浏览器接收端     │  拉流  │ (SSE + hls.js)   │
+└──────────────────────────┘          └───────────────┬──────────────────┘        └──────────────────┘
                                                       │ 带 Referer/Cookie/UA 请求
                                                       ▼
                                               视频网站 CDN / 源站
 ```
 
-网关可以跑在：家里的电脑 / NAS / 树莓派 / 软路由，或手机本身（安卓 Termux）。见 §9 关于原生 App 的演进。
+网关跑在家里任意一台常开的设备上：电脑、NAS、树莓派、软路由。安卓 Termux 理论上可行，但收组播不可靠（系统需要 MulticastLock），多半要手动添加电视。
 
 ## 4. 组件
 
-### 4.1 浏览器扩展（`extension/`）
-
-Manifest V3，一套代码覆盖：Firefox 安卓、Edge 安卓、Kiwi 系浏览器、Safari iOS/macOS（Xcode 转换）、电脑上的 Chrome/Edge/Firefox。
+### 4.1 浏览器扩展（`extension/`，Manifest V3）
 
 | 文件 | 作用 |
 |------|------|
-| `sniffer.js` | 以 `world: "MAIN"` 在页面 JS 环境 `document_start` 注入（不支持 MAIN world 的浏览器由 `content.js` 回退注入）。Hook `fetch`、`XMLHttpRequest`（按 URL 和响应 Content-Type / `#EXTM3U` 内容识别）、`URL.createObjectURL(MediaSource)`（标记 MSE）、`navigator.requestMediaKeySystemAccess`（标记 DRM）、`HTMLMediaElement.src` setter、`play` 事件。 |
-| `background.js` | `webRequest.onBeforeSendHeaders`（Chrome 加 `extraHeaders`）记录**真实请求头**；`onHeadersReceived` 按 URL + Content-Type 识别 HLS/DASH/视频文件，排除切片/图片；按标签页聚合、排序（HLS master > HLS > DASH > MP4，降权广告和小文件），角标显示数量；MV3 Service Worker 被回收时用 `storage.session` 恢复。 |
-| `content.js` | 页面 ↔ 后台桥接；在顶层页面显示悬浮“📺 投屏 (n)”按钮（移动端扩展菜单藏得很深，悬浮按钮是主要入口），点击后在新标签页打开投屏面板。 |
-| `popup.*` | 投屏面板：视频列表、电视列表、投屏方式、简易遥控。投屏时通过 `cookies.getAll` 补齐 **HttpOnly 登录 Cookie**（页面脚本读不到）。抓不到时可“交给网关深度解析”。 |
+| `sniffer.js` | 在页面 JS 环境里最早注入。Hook `fetch`、`XMLHttpRequest`、`MediaSource` / `ManagedMediaSource`、`<video>.src`。从内容识别 HLS 总播放列表（`#EXT-X-STREAM-INF`）。**只有网页真的调用 `setMediaKeys` 才算 DRM**：很多播放器对任何视频都会先问一句支不支持 Widevine。 |
+| `background.js` | 用 `webRequest` 记录每个媒体请求**真实的**请求头，并按主机分别保存（CDN 往往有自己的 Cookie）。按标签页聚合、排序：当前这一集优先于之前播放的（单页网站切集不会重新加载网页），总播放列表优先于它的清晰度、音轨和字幕。编号切片、反复刷新的直播地址会合并，不会把正片挤出列表。Service Worker 被回收后从 `storage.session` 恢复，恢复完成前的事件先排队。 |
+| `content.js` | 页面与后台之间的桥；在顶层页面显示悬浮“投屏”按钮，播放器在 iframe 里时也会出现。 |
+| `popup.*` | 投屏面板。打开时让网关把候选逐个验一遍，去掉失效的，把分开的画面和声音配对；投屏后跟踪到确认播放为止；重新打开时恢复遥控。 |
 
 ### 4.2 书签脚本（`gateway/public/bookmarklet.js`）
 
-给不能装扩展的浏览器（iOS Safari、安卓 Chrome）用。它在点击时运行，无法回溯 hook 网络，所以改为收集：
+给不能装扩展的浏览器用。它在点击时才运行，看不到请求头，所以收集：已加载资源的地址（浏览器最多保留 250 条）、之后新产生的请求（打开卡片后再点播放也能抓到）、`<video>` 地址、同源 iframe、跨域 iframe 的地址、`document.cookie`（不含 HttpOnly）。
 
-- `performance.getEntriesByType('resource')`：页面已经请求过的所有 URL，**MSE 播放器拉过的 m3u8 就在这里**；
-- `<video>/<source>` 地址、同源 iframe（递归）、HTML/内联脚本中的流地址；
-- 跨域 iframe 地址（交给网关服务端解析）；
-- `document.cookie`、UA、标题；`video.mediaKeys` 非空则提示 DRM。
-
-**关键细节**：HTTPS 网页里 `fetch('http://192.168.x.x')` 会被混合内容策略拦截，所以书签脚本不直接调网关，而是弹出一个底部卡片，用户点按钮后**顶层跳转**到 `http://网关/#p=<base64url(JSON)>`（顶层导航不受混合内容限制；数据放在 URL fragment 中，不会出现在任何请求日志里）。网关页面读取后立即从地址栏清除。
+HTTPS 网页向 `http://192.168.x.x` 发请求会被混合内容策略拦下，新版 Chrome（142 起）还要弹出本地网络访问授权。因此书签脚本不调用网关，而是让用户点一下按钮，**顶层跳转**到 `http://网关/#p=<数据>`。数据放在 `#` 后面，不会出现在请求和日志里，网关页面读完就从地址栏清掉。
 
 ### 4.3 网关（`gateway/`）
 
-零运行时依赖（Node ≥ 20 内置模块），可选增强：`ffmpeg`（转封装）、`yt-dlp`（站点专用解析器）、`playwright`（无头浏览器嗅探）。
+没有 npm 依赖（Node ≥ 20）。可选增强：`ffmpeg`/`ffprobe`（转封装、转码）、`yt-dlp`（站点专用解析）、`playwright`（无头浏览器嗅探）。
 
 | 模块 | 说明 |
 |------|------|
-| `discovery/ssdp.js` | 每个网卡发送 `M-SEARCH`（ST=MediaRenderer），同时监听 1900 端口的 NOTIFY/byebye；支持单播 SSDP 目标（容器/VPN 无组播时）。 |
-| `discovery/mdns.js` | 手写 DNS 报文编解码（含名称压缩），从临时端口发 legacy-unicast 查询 `_googlecast._tcp.local`，不与系统 avahi/Bonjour 抢 5353。 |
-| `renderers/dlna.js` | 解析设备描述（URLBase、相对 controlURL），SOAP 调用 `SetAVTransportURI`（带 DIDL-Lite 元数据、DLNA.ORG_OP/FLAGS）、`Play/Pause/Stop/Seek`、`GetPositionInfo`、`RenderingControl.SetVolume`；`ConnectionManager.GetProtocolInfo` 读取电视声明支持的 MIME，用于决策。兼容处理：电视忙时先 `Stop` 再设置、元数据被拒时退回空元数据、`Play` 返回 701 时重试。 |
-| `renderers/chromecast.js` | 手写 CASTV2（TLS + 长度前缀 protobuf `CastMessage`），心跳、启动 Default Media Receiver（`CC1AD845`）、`LOAD`/`PLAY`/`PAUSE`/`SEEK`/`SET_VOLUME`/`GET_STATUS`。 |
-| `renderers/web.js` | 电视浏览器接收端：电视打开 `http://网关/tv`，通过 SSE 接收指令、POST 回报状态；页面按需从 CDN 加载 hls.js / dash.js。覆盖没有 DLNA、或 DLNA 播放器不支持 HLS 的电视。 |
-| `proxy/relay.js` | 核心中继，见 §5。 |
-| `proxy/hls.js` / `proxy/dash.js` | 播放列表 / MPD 改写（纯函数，单元测试覆盖）。 |
-| `extract/` | 服务端解析流水线，见 §6。 |
-| `cast.js` | 归一化媒体描述、探测、DRM 拦截、直连/代理/转封装决策、会话与遥控。 |
-| `transcode.js` | `ffmpeg -c copy -f mpegts`，输入走本地 relay（因此仍带浏览器上下文）；两路输入时 `-map 0:v -map 1:a` 合并音视频；输出不用 chunked 编码（部分电视不兼容）；拖动进度时以 `-ss` 重启。 |
-| `public/` | 手机遥控页、电视接收端、书签脚本模板。 |
+| `discovery/` | SSDP（DLNA）和 mDNS（Chromecast），自己编解码报文。每次搜索都重新核对网卡：网关比 Wi-Fi 先启动、换了 IP 都能恢复。 |
+| `devices.js` | 设备表。电视换了 IP 或端口会跟过去，但旧地址还有应答时不切换；同一地址换成了另一台电视时，旧的条目会移除。 |
+| `renderers/dlna.js` | `SetAVTransportURI`（带 DIDL-Lite）、播放控制、`GetProtocolInfo`。连不上（4 秒）立即报“可能已关机”；连上之后的慢响应和各种怪癖才重试。 |
+| `renderers/chromecast.js` | 手写 CASTV2。**只有投屏动作会启动接收器**，查询状态不会把别人正在看的 YouTube 顶掉。 |
+| `renderers/web.js` + `/tv` | 电视浏览器接收端：SSE 收指令，用 ES5 编写以兼容旧电视浏览器。hls.js / dash.js 随网关提供，**电视不需要能上外网**。浏览器禁止自动出声时先静音播放，提示按“确认”键。 |
+| `proxy/` | 中继与 HLS / DASH 改写，见 §5。 |
+| `extract/` | 视频地址解析，见 §6。 |
+| `cast.js` | 决策、看门狗、会话，见 §7。 |
+| `transcode.js` | ffmpeg，见 §7.3。 |
+| `util/` | HTTP 客户端（重定向、Cookie、解压、超时）、网络守卫、线性时间的 HTML/XML 解析。 |
 
-## 5. 中继代理（relay）细节
-
-URL 刻意做短（部分电视对 URL 长度敏感）：
+## 5. 中继（relay）
 
 ```
-/r/<sourceId>/<n>/<文件名>        → 某个具体的上游 URL（第 n 个登记项）
+/r/<sourceId>/<n>/<文件名>        → 某个具体的上游地址（第 n 个登记项）
 /r/<sourceId>/d<n>/<相对路径>     → 某个上游目录下的任意路径（DASH 模板生成的地址）
 ```
 
-- **只中继登记过的地址**：主地址 + 从它的播放列表里解析出来的地址（不是开放代理）；DASH 目录映射会校验解析后的地址不能逃出该目录（`..` 攻击）。
-- **请求**：回放 `Referer / Origin / Cookie / User-Agent / Authorization / X-*`；转发电视的 `Range`；`Accept-Encoding: identity`（保证 Content-Length 准确）；跨域重定向时丢弃 Cookie/Authorization（与浏览器一致）。
-- **HLS 改写**：master 与 media playlist、`EXT-X-KEY`（AES-128 密钥）、`EXT-X-MAP`、`EXT-X-MEDIA`、`EXT-X-I-FRAME-STREAM-INF`、`EXT-X-PART`、`EXT-X-PRELOAD-HINT`、`EXT-X-RENDITION-REPORT`；按重定向后的最终地址解析相对路径；保留 `.m3u8` / `.ts` 文件名（有的电视按扩展名判断格式）；`skd://`（FairPlay）不改写。
-- **DASH 改写**：插入/改写 MPD 级 `BaseURL` 为目录映射；绝对地址的 `BaseURL`、`media`、`initialization` 同样映射；模板（`$Number$` 等）保持不变。
-- **`Range: bytes=0-`**（ffmpeg 和很多电视默认发送）对清单和切片按完整请求处理，以便改写。
-- **伪装切片**：切片以 PNG/JPEG/GIF/BMP/WebP 签名开头、且其后找到连续 3 个间隔 188 字节的 `0x47` 同步字节时，剥掉前缀，修正 Content-Length 和 Content-Type。
-- **响应头**：`Access-Control-Allow-Origin: *`（Chromecast / 电视浏览器需要）、修正通用 Content-Type（`application/octet-stream`、`image/png` → 按扩展名/内容推断）、`transferMode.dlna.org`、按需返回 `contentFeatures.dlna.org`、透传 `Content-Range/Accept-Ranges/ETag`。
+URL 刻意做短，保留扩展名（有的电视按扩展名判断格式）。只中继登记过的地址；目录映射会拒绝逃出目录的路径。
 
-## 6. 视频地址获取流水线
+**发给源站的请求**
+- 按主机回放：对抓过请求头的主机，用它自己的那一份；同一站点的其他主机沿用；别的站点拿不到 `Cookie` / `Authorization` / `X-*`。每一跳重定向都重新判断。
+- **Cookie 罐**：有的 CDN 在播放列表响应里才下发 token（`Set-Cookie`），之后的切片请求会带上，并遵守域名、路径、有效期。
+- 复用的空闲连接被对方关掉时换新连接重试一次；电视挂断时立即取消对源站的请求。
 
-优先级从“最可靠”到“最重”：
+**改写**
+- HLS：所有清单、密钥、`EXT-X-MAP`、低延迟分片等地址；转发低延迟播放所需的 `_HLS_*` 参数，且不改动已签名的查询串。`skd://`（FairPlay）不改。
+- DASH：按目录映射，处理多级 `BaseURL`、`../`、根相对路径、目录里含 `$RepresentationID$` 的模板；去掉直播清单的 `<Location>`，否则播放器会绕过中继。
 
-1. **客户端候选**（扩展 / 书签脚本）——来自真实页面，用页面上下文逐个探测，丢弃失效的；
-2. **地址本身就是媒体**（用户直接粘贴了 m3u8/mp4）；
-3. **静态 HTML**：`<video>/<source>`、`og:video`、JSON-LD `contentUrl`、内联脚本里转义过的地址（`\/`、`/`）、并跟进一层 iframe 嵌入页（Referer 设为外层页面）；
-4. **yt-dlp**（若安装）：上千个站点的专用解析器，支持音视频分离格式；
-5. **无头 Chromium**（若安装 Playwright）：加载页面、尝试点播放、记录媒体请求和**实际发送的请求头**。
+**发给电视的响应**
+- 剥掉伪装切片的图片头；按实际内容给出正确的 `Content-Type`；加 CORS 头；源站强行压缩的清单先解压。
+- **断点续传**：长片中途断线时，用 `Range` + `If-Range` 从断点接着取，电视察觉不到；还没发出数据就断的，直接重来。
+- 直播会不断产生新切片，登记项满了以后回收最旧的切片，不回收清单和密钥。
 
-所有候选都会带上下文做一次探测：确认类型（嗅探 `#EXTM3U`、`<MPD`、`ftyp`、TS 同步字节、EBML）、识别 DRM（Widevine/PlayReady/FairPlay 的 KEYFORMAT / ContentProtection）、直播/点播、master/变体，然后排序。
+## 6. 视频地址从哪来
 
-## 7. 投屏决策算法（`cast.js`）
+从可靠到费力，找到就停：
+
+1. **客户端候选**（扩展 / 书签脚本）；
+2. **地址本身就是视频**；
+3. **静态 HTML**：`<video>`、`og:video`、JSON-LD、脚本里的地址、`player.html?url=…`，并跟进一层 iframe；
+4. **yt-dlp**（若安装）；
+5. **无头 Chromium**（若安装 Playwright）：打开网页、点播放、记录媒体请求和请求头。
+
+第一个找到的可能是片头广告，所以有“都不是？让网关深入查找”：跑完全部步骤，合并排序。
+
+每个候选都会**带上下文探测**，按文件开头的内容而不是扩展名判断：
+
+- 200 但内容是网页（登录失效、链接过期）不算视频；
+- 猜的 Referer 被 403 时，去掉再试一次（有的 CDN 只封外站 Referer，允许为空）；
+- 总播放列表找到后，它的各个清晰度、音轨、字幕不再单独列出；
+- 只有画面、只有声音的 MP4 通过 `moov` 识别，自动配对成一个候选。
+
+## 7. 投屏决策（`cast.js`）
+
+### 7.1 选起点
 
 ```
-normalize(media):  用浏览器上下文探测 → 不可达: 报“链接可能已过期，请回到网页重新播放”
-                                     → 检出 DRM: 拒绝并提示用官方 App
-plan(media, device, mode=auto):
-  若音视频分离                     → 转封装（需要 ffmpeg）
-  若 DLNA 电视声明不支持该 MIME，
-     或 DLNA + DASH（未声明支持），
-     或 FLV/AVI                    → 转封装（有 ffmpeg 时）
-  needCors = 设备是 Chromecast/电视浏览器 且 是 HLS/DASH
-  probeDirect(不带任何 Cookie/Referer，模拟电视；needCors 时要求 ACAO 头；
-              HLS 会继续探测变体、密钥、首个切片，切片是伪装图片也算失败)
-     成功 → 直连（网关不承担流量）
-     失败 → 代理
+检出 DRM                                  → 拒绝，提示用官方 App
+音视频分离                                 → 转封装（没有 ffmpeg 则说明需要安装）
+DASH 投 DLNA；FLV/AVI 投浏览器类设备；
+  或电视明确不支持该格式                     → 转封装（有 ffmpeg 时）
+模拟电视匿名访问，拿到的是同一个视频           → 直连
+其余                                      → 代理
 ```
 
-用户也可以手动指定“直连 / 代理 / 转封装”。
+“同一个视频”的检查包括：类型和长度一致、清单确实以 `#EXTM3U` 开头、首个切片像视频、密钥是 16 字节。只看状态码会被“200 + 请在浏览器打开”骗过。
+
+**HTTPS 视频投 DLNA 电视一律走代理**：电视有没有可用的 TLS 从网关这边测不出来，中继用的是 HTTP。代价是这类投屏的流量都经过网关。
+
+### 7.2 盯到真的播出来
+
+```
+直连 ──失败──▶ 代理 ──失败──▶ 转封装（复制）──失败──▶ 转封装（重新编码为 H.264）
+```
+
+投屏后每秒看一次：电视报告的状态和进度，以及它经网关实际下载的数据。
+
+| 观察到的 | 结论 |
+|---------|------|
+| 进度在走，或连续几次报告“播放中” | 正在播放 |
+| 报错；宽限期（5 秒）后仍是停止；25 秒还在加载且没取到数据 | 换下一种方式 |
+| 源站返回 4xx | 停止尝试：换方式也没用，提示回网页重新播放 |
+| 电视从没来网关取过数据 | 提示检查访客网络 / AP 隔离 |
+| 电视什么也不报告 | 标为“无法确认”，请用户看一眼电视，不谎报成功 |
+
+某台电视直连失败、代理成功后会记住（到网关重启为止），下次直接走代理。用户手动选了方式时只用那一种（转封装仍会在需要时重新编码）；用户开始遥控后不再自动切换。
+
+### 7.3 ffmpeg
+
+| 目标设备 | 容器 | 可直接复制的视频编码 |
+|---------|------|------------------|
+| DLNA | MPEG-TS | H.264、HEVC、MPEG-2 |
+| Chromecast、电视浏览器 | 分片 MP4 | H.264、HEVC、VP9、AV1 |
+
+能复制就复制，树莓派也够用；容器装不下的编码（如 VP9 装进 TS）才转成 H.264，音频转 AAC，这需要较强的 CPU，可用 `--no-reencode` 关掉。输入走本机中继，因此仍带浏览器上下文，并且限制 ffmpeg 只能用 HTTP 类协议。先拿到第一段输出才回 200，失败就回 502，让看门狗能反应。拖动进度靠从新位置重启 ffmpeg。
 
 ## 8. 安全、隐私与合规
 
-- **不破解 DRM**。检测到 Widevine / PlayReady / FairPlay / CENC 立即拒绝，提示使用官方投屏。AnyCast 只是让电视以“和你的浏览器相同的身份”播放你本来就能在这台手机上播放的内容，等价于把浏览器的播放器搬到电视上。
-- **Cookie 只在局域网内流动**：扩展 → 网关（局域网 HTTP），书签脚本数据放在 URL fragment；网关只在内存中保存，会话结束（停止投屏或 6 小时闲置）即删除。
-- **网关默认信任局域网**。共享网络（宿舍、公司）请用 `--token` 启用访问令牌；relay 只代理登记过的地址，不是开放代理。
-- 网关不需要也不会访问除视频源站之外的任何外部服务；电视浏览器接收端仅在电视不支持原生 HLS/DASH 时从 jsDelivr 加载固定版本的 hls.js / dash.js。
+**不破解 DRM。** 检测到就拒绝。
 
-## 9. 平台与产品形态演进
+**谁能指挥网关**
 
-| 阶段 | 形态 | 说明 |
-|------|------|------|
-| **v0.1（本仓库）** | 局域网网关 + 扩展 + 书签脚本 + 手机网页遥控 | 不需要上架任何应用商店，所有平台立刻可用；需要一台常开设备（或安卓 Termux）。 |
-| v0.2 | 安卓 App：内置浏览器（WebView）+ 内嵌网关 | WebView `shouldInterceptRequest` 天然拿到全部请求和请求头；网关逻辑用 Kotlin 移植（NanoHTTPD/Ktor 做 relay，Cling/jUPnP 或自写 SSDP/SOAP，Cast 用官方 Sender SDK）；注册为系统“分享”目标（`ACTION_SEND`），从任何 App 分享链接即可投屏；前台服务保证投屏期间不被杀。 |
-| v0.3 | iOS App：Safari Web Extension（复用 `extension/`）+ App 内中继 | iOS 后台限制严格：代理模式需要 App 前台或使用后台音频会话；AirPlay 可直接用 `AVPlayer` + 中继地址（系统负责 AirPlay 2 配对）；DLNA 同安卓。 |
-| v0.4 | 电视端 App（Android TV / Google TV / 国内电视应用市场） | 作为接收端替代 DLNA：内置 ExoPlayer，可直接接收“地址 + 请求头”，在大多数情况下不再需要中继；支持弹幕、倍速等。 |
+| 威胁 | 措施 |
+|------|------|
+| 你访问的恶意网页偷偷调用网关 | 检查 `Origin`，只接受网关自己的页面和浏览器扩展；请求体必须是 JSON |
+| DNS 重绑定（恶意域名指向网关） | 检查 `Host`，只接受 IP 和内网域名，其他用 `--allow-host` 放行 |
+| 恶意网页跳转到 `网关/#p=…` | 公网地址照常解析；指向内网地址时先弹窗确认 |
+| 同一网络里的其他人 | **默认信任局域网。** 宿舍、公司等共享网络请用 `--token`。电视页面用 8 位配对码，这个码只能用来“当电视”，不能操作网关 |
 
-为什么第一版选“网关”而不是直接做 App：网关在**任何手机、任何浏览器**上都能立刻验证全部核心技术（嗅探、上下文中继、清单改写、DLNA/Cast 控制、转封装），这些逻辑后续原样移植进 App。
+**网关会访问什么**
+
+- 来自公网网页的地址不能指向内网（路由器、NAS），在**建立连接时**按实际 IP 检查，覆盖重定向和域名解析。内网网页（如 NAS）的视频可以投。
+- 网关本机只监听 127.0.0.1 的服务一律不访问。
+- 无头浏览器的全部流量经过网关内置的守卫代理，用同一套检查。
+- 198.18.0.0/15 特意放行：Clash / Surge 等的 fake-ip 用的就是这一段。
+
+**凭据**
+
+- 登录 Cookie 只发给网页自己的站点；跨站只给来源站点，不给完整网页地址。“同一站点”按域名后两段（`.com.cn`、`.co.uk` 等按三段）近似判断，没有内置完整的公共后缀表。
+- 只存在内存里，停止投屏或闲置 6 小时后删除。扩展到网关之间是局域网内的**明文 HTTP**。
+- 网关只联系视频来源，不联系任何第三方服务；播放器脚本已内置。
+
+**接受的风险**：DLNA 协议没有身份验证，局域网里的恶意设备可以冒充电视。旧地址有应答时不会被顶替，但不能完全防住。
+
+## 9. 平台支持
+
+| 环境 | 推荐方式 |
+|------|---------|
+| Firefox 安卓 | 扩展（发布到 AMO，或安装签名后的 .xpi） |
+| Safari iOS / iPadOS | 扩展（用 Xcode 转换）；或书签脚本，个别内容安全策略严格的网站会拦截书签脚本 |
+| 桌面 Chrome / Edge / Firefox | 扩展 |
+| Vivaldi 安卓 | 新版可从 Chrome 应用商店装扩展，前提是先上架 |
+| Chrome 安卓 | 不支持扩展：用书签脚本，需在地址栏输入书签名来运行 |
+| Edge 安卓 | 正式版只能装官方精选扩展：用书签脚本 |
+
+Safari 没有可用的 `webRequest`，只能靠页面嗅探加 Cookie 接口，抓不到自定义请求头。
+
+**后续方向**
+
+| 阶段 | 内容 |
+|------|------|
+| 下一步 | **真机验证**（见 §11），再决定下面的先后 |
+| 近期 | 手机扫码配对；记住手动添加的设备（现在重启就丢）；字幕；内联在脚本里或 `blob:` 形式的 m3u8 |
+| 安卓 App | 内置浏览器 + 内嵌网关，不再需要常开设备；注册为系统“分享”目标 |
+| iOS App | Safari 扩展 + App 内中继；AirPlay 交给系统 `AVPlayer`。难点是后台限制 |
+| 电视端 App | 直接接收“地址 + 请求头”，多数情况下不需要中继 |
+
+先做网关而不是 App，是因为任何手机、任何浏览器都能马上用它验证核心链路。
 
 ## 10. 已知限制
 
-- DRM 内容不支持（设计如此）。
-- 链接有效期很短、或 CDN 把签名绑定到手机 IP + 网关在另一个出口 IP 时，代理模式可能失败（同一个家庭网络通常是同一出口 IP）。
-- 通过 WebSocket / WebRTC / 自定义加密协议（非标准 HLS AES-128）传输的视频无法处理。
-- 转封装模式不能按字节拖动，进度跳转通过重启 ffmpeg 实现，会有 1–2 秒缓冲。
-- 书签脚本拿不到 HttpOnly Cookie；需要登录的网站推荐用扩展。
-- AirPlay（Apple TV）未实现：AirPlay 2 需要配对认证，计划在 iOS App 中通过系统 `AVPlayer` 实现；搭载“乐播投屏”的国产电视同时支持 DLNA，已可使用。
+- 不支持 DRM 内容。
+- 签名绑定手机 IP、而手机走的是移动网络或 VPN 时，网关会被拒绝。
+- 不支持 WebSocket / WebRTC / 自定义加密的视频流。
+- 书签脚本拿不到 HttpOnly Cookie 和自定义请求头，需要登录的网站请用扩展。
+- 转封装模式下拖动进度会重新缓冲；不带字幕。
+- 投 Chromecast 时，带 CMAF 切片的 HLS 需要声明切片格式，已按文档实现；分片 MP4 输出在文档中没有明确承诺，需要真机确认。
+- 不支持 AirPlay（Apple TV）。
+- 电视声明的支持格式常常不全，所以“未声明 HLS”仍会尝试，靠看门狗兜底。
 
-## 11. 测试
+## 11. 测试与验证状态
 
-`npm test`（50 个用例，约 2 秒）+ `npm run test:browser`（4 个 Playwright 用例），全部本地运行，不依赖真实电视：
+`npm test`（118 个用例）和 `npm run test:browser`（13 个用例，真实 Chromium）。
 
-- `test/fixtures/origin.js`：模拟一个“难投屏”的视频网站——Referer+Cookie 防盗链、相对路径、AES-128、伪装成 PNG 的 TS 切片、DASH 模板、FairPlay DRM、需要从脚本/iframe 中提取地址的页面、MSE 播放页、EME 页面；
-- `tools/fake-dlna-tv.js`：模拟 DLNA 电视（SSDP 应答、设备描述、AVTransport/RenderingControl/ConnectionManager），收到 `Play` 后像真实电视一样**不带任何 Cookie/Referer** 去拉流并校验内容；
-- `test/fixtures/fake-chromecast.js`：TLS + CASTV2 的模拟 Chromecast，拉清单时带 `Origin` 检查 CORS；
-- 端到端用例证明：**直接把地址交给电视会 403 失败，经 AnyCast 中继后电视正常播放**；开放 CDN 自动直连；DRM 被拒绝；ffmpeg 将真实 HLS、以及分离的音视频合成为一条 TS 流（ffprobe 验证同时含音视频轨）；
-- 浏览器用例：页面嗅探器识别 MSE 与 EME；书签脚本 → 手机遥控页 → 电视播放的完整用户流程；**真实加载扩展**，从网页捕获流和请求头并投屏成功。
+**已经验证的**
+- 模拟的“难投屏”网站（防盗链、AES-128、伪装切片、DASH、音视频分离、DRM、断线、错误页返回 200 等）投到模拟的 DLNA 电视和 Chromecast。模拟电视和真电视一样不带 Cookie 和 Referer，按自己支持的格式真实拉流。
+- 直接把地址交给模拟电视会 403，经 AnyCast 能播；失败后逐级切换直到播放。
+- 真实 ffmpeg 转封装和重新编码，用 ffprobe 检查结果。
+- 真实 Chromium：扩展抓流投屏、单页切集、iframe 播放器、书签脚本完整流程、电视接收页播放 HLS / DASH / MP4、令牌与配对码、无头解析的内网隔离。
+- §8 中的每类攻击都有对应用例。
+
+**还没有验证的**
+- 任何一台真实电视、Chromecast 或手机；
+- Safari、Firefox 里的扩展；老电视浏览器里的接收页；
+- 自动化测试用的是模拟的 yt-dlp；重审时只用真实版本验证过防参数注入的写法，没有用它解析过真实网站；
+- Termux。
+
+真机验证建议按这个顺序：① `/tv` 接收页 ② DLNA 电视投一个公开 MP4 ③ 投一个防盗链 HLS ④ 音视频分离的网站 ⑤ Chromecast。
+
+## 12. 第二版改了什么
+
+| 第一版 | 问题 | 现在 |
+|--------|------|------|
+| 电视回 200 就报“投屏成功” | 电视其实没播，用户不知道为什么 | 闭环确认，自动降级，说明原因 |
+| Cookie 发给所有地址 | 登录 Cookie 泄露给第三方视频主机和 iframe | 按站点、按主机发送 |
+| “不是开放代理” | 恶意网页能借网关访问内网、操作 API；恶意跳转能让网关崩溃 | §8 的整套守卫 |
+| 只转封装成 TS、只复制 | Chromecast 和浏览器播不了 TS；VP9 复制进 TS 是坏流 | 按设备选容器，必要时重新编码 |
+| 中继只转发一次 | 长片断线就停；直播切片登记满后出错 | 断点续传、回收、Cookie 罐 |
+| 查询状态会启动接收器 | 遥控页开着就会顶掉别人在看的内容 | 只有投屏动作才启动 |
+| 接收页从 CDN 加载播放器 | 电视不能上外网就用不了 | 随网关提供 |
+| 扩展按时间淘汰、问到 DRM 就算 DRM | 正片被切片挤掉；普通视频被误判为 DRM | 按可能性排序淘汰；真正启用才算 |

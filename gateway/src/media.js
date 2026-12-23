@@ -64,25 +64,92 @@ function detectKind(url, contentType) {
   return null;
 }
 
+/** MPEG-TS: a sync byte every 188 bytes. One alone proves nothing ("GIF" starts with it too). */
+function isTs(buf) {
+  return buf.length > 188 && buf[0] === 0x47 && buf[188] === 0x47;
+}
+
+/** Could this be the start of an (unencrypted) HLS segment? */
+function looksLikeSegment(buf) {
+  if (isTs(buf) || sniffKind(buf) === 'progressive' || isMp4Fragment(buf)) return true;
+  if (buf[0] === 0xff && (buf[1] & 0xf0) === 0xf0) return true; // ADTS audio
+  return /^(?:ID3|WEBVTT)/.test(buf.toString('latin1', 0, 6));
+}
+
 /** Sniff a response body prefix. */
 function sniffKind(buf) {
   if (!buf || !buf.length) return null;
-  const head = buf.subarray(0, 2048).toString('latin1');
+  const head = buf.subarray(0, 4096).toString('latin1');
   if (head.replace(/^﻿|^\xEF\xBB\xBF/, '').trimStart().startsWith('#EXTM3U')) return 'hls';
   if (/<MPD[\s>]/.test(head)) return 'dash';
   if (head.slice(4, 8) === 'ftyp') return 'progressive';
   if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'progressive'; // EBML (mkv/webm)
   if (head.startsWith('FLV')) return 'progressive';
-  if (buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47)) return 'progressive'; // MPEG-TS
+  if (head.startsWith('RIFF') && head.slice(8, 12) === 'AVI ') return 'progressive';
+  if (isTs(buf)) return 'progressive';
   return null;
 }
 
-function mimeFor(kind, url, contentType) {
+/**
+ * What is inside an MP4, judged from its beginning? Sites like Bilibili serve
+ * the picture and the sound as two separate files; telling them apart is what
+ * lets us put them back together. Returns null when the header is not (fully)
+ * within `buf`, e.g. a film with a large or trailing moov.
+ * @returns {{video:string|null, audio:string|null}|null} codec four-cc per track type
+ */
+function mp4Tracks(buf) {
+  let pos = 0;
+  while (pos + 8 <= buf.length) {
+    const size = buf.readUInt32BE(pos);
+    const type = buf.toString('latin1', pos + 4, pos + 8);
+    if (size < 8) return null; // 64-bit or open-ended box: only mdat does that
+    if (type === 'moov') {
+      if (pos + size > buf.length) return null;
+      return scanMoov(buf.subarray(pos, pos + size));
+    }
+    pos += size;
+  }
+  return null;
+}
+
+function scanMoov(moov) {
+  const out = { video: null, audio: null };
+  let track = null;
+  for (let i = 8; i + 20 <= moov.length; i++) {
+    const tag = moov.toString('latin1', i, i + 4);
+    if (tag === 'hdlr') {
+      const handler = moov.toString('latin1', i + 12, i + 16);
+      track = handler === 'vide' ? 'video' : handler === 'soun' ? 'audio' : null;
+      if (track && !out[track]) out[track] = 'unknown';
+    } else if (tag === 'stsd' && track && out[track] === 'unknown') {
+      out[track] = moov.toString('latin1', i + 16, i + 20).trim();
+    }
+  }
+  return out;
+}
+
+/** A lone fMP4 segment (no header of its own) is not something a TV can play. */
+function isMp4Fragment(buf) {
+  return /^(?:styp|moof|sidx|msdh|emsg|prft)$/.test(buf.toString('latin1', 4, 8));
+}
+
+/** Container of a plain media file, judged from its first bytes. */
+function sniffMime(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf.toString('latin1', 4, 8) === 'ftyp') return 'video/mp4';
+  if (buf.readUInt32BE(0) === 0x1a45dfa3) return buf.subarray(0, 64).includes('webm') ? 'video/webm' : 'video/x-matroska';
+  if (buf.toString('latin1', 0, 3) === 'FLV') return 'video/x-flv';
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'AVI ') return 'video/x-msvideo';
+  if (isTs(buf)) return 'video/mp2t';
+  return null;
+}
+
+function mimeFor(kind, url, contentType, head) {
   if (kind === 'hls') return 'application/vnd.apple.mpegurl';
   if (kind === 'dash') return 'application/dash+xml';
   const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
   if (/^(video|audio)\//.test(ct)) return ct;
-  return mimeFromExt(url) || 'video/mp4';
+  return sniffMime(head) || mimeFromExt(url) || 'video/mp4';
 }
 
 function detectDrm(text) {
@@ -92,7 +159,7 @@ function detectDrm(text) {
   if (/#EXT-X-(?:SESSION-)?KEY/.test(s) || /<ContentProtection/i.test(s)) {
     for (const d of DRM_SYSTEMS) if (d.re.test(s)) return d.name;
   }
-  if (/#EXT-X-(?:SESSION-)?KEY:[^\n]*METHOD=SAMPLE-AES-CTR/.test(s)) return 'CENC';
+  if (/METHOD=SAMPLE-AES-CTR/.test(s) && /#EXT-X-(?:SESSION-)?KEY:/.test(s)) return 'CENC';
   return null;
 }
 
@@ -123,7 +190,11 @@ module.exports = {
   mimeFromExt,
   detectKind,
   sniffKind,
+  sniffMime,
   mimeFor,
+  mp4Tracks,
+  isMp4Fragment,
+  looksLikeSegment,
   detectDrm,
   isImageSignature,
   findTsSync,

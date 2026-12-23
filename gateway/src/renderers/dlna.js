@@ -18,6 +18,7 @@ class UpnpError extends Error {
     super(`${action} failed: UPnP ${code || status} ${description || ''}`.trim());
     this.code = code ? Number(code) : null;
     this.status = status;
+    this.refused = true; // the TV is there and said no, as opposed to being unreachable
   }
 }
 
@@ -55,8 +56,8 @@ function parseDeviceDescription(xml, location) {
   };
 }
 
-async function fetchDeviceDescription(location) {
-  const res = await fetchText(location, { timeout: 5000, limit: 1024 * 1024 });
+async function fetchDeviceDescription(location, timeout = 5000) {
+  const res = await fetchText(location, { timeout, deadline: timeout * 2, limit: 512 * 1024 });
   if (res.status !== 200) throw new Error(`Description ${location} -> HTTP ${res.status}`);
   return parseDeviceDescription(res.text, location);
 }
@@ -120,7 +121,14 @@ const STATE_MAP = {
   NO_MEDIA_PRESENT: 'idle',
 };
 
-function soapRequest(controlURL, serviceType, action, args, timeout = 8000) {
+const CONNECT_TIMEOUT_MS = 4000;
+
+/**
+ * Errors carry `refused` when the TV is there but did not do it (error reply,
+ * reset, too slow) and another attempt may help. A TV that cannot even be
+ * connected to is switched off, and more attempts only keep the user waiting.
+ */
+function soapRequest(controlURL, serviceType, action, args, timeout = 10000) {
   const body = Buffer.from(buildSoapEnvelope(serviceType, action, args), 'utf8');
   const u = new URL(controlURL);
   return new Promise((resolve, reject) => {
@@ -128,7 +136,6 @@ function soapRequest(controlURL, serviceType, action, args, timeout = 8000) {
       u,
       {
         method: 'POST',
-        timeout,
         headers: {
           'Content-Type': 'text/xml; charset="utf-8"',
           'Content-Length': body.length,
@@ -140,8 +147,16 @@ function soapRequest(controlURL, serviceType, action, args, timeout = 8000) {
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
+        // 'close' rather than 'end': some TVs announce a longer body than they
+        // send, and then 'end' never comes.
+        res.on('error', () => {});
+        res.on('close', () => {
+          clearTimeout(timer);
           const text = Buffer.concat(chunks).toString('utf8');
+          if (!res.complete && !/<\/(?:[\w.-]+:)?Envelope\s*>/i.test(text)) {
+            reject(Object.assign(new Error(`${action}: TV broke off its reply`), { refused: true }));
+            return;
+          }
           if (res.statusCode >= 200 && res.statusCode < 300) {
             resolve(findFirst(text, `${action}Response`) ?? text);
             return;
@@ -150,8 +165,18 @@ function soapRequest(controlURL, serviceType, action, args, timeout = 8000) {
         });
       },
     );
-    req.on('timeout', () => req.destroy(new Error(`${action} timed out`)));
-    req.on('error', reject);
+    let connected = false;
+    let timer = setTimeout(() => req.destroy(new Error('connect timed out')), CONNECT_TIMEOUT_MS);
+    req.on('socket', (socket) => socket.once('connect', () => {
+      connected = true;
+      clearTimeout(timer);
+      timer = setTimeout(() => req.destroy(new Error(`${action} timed out`)), timeout);
+    }));
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      if (connected) reject(Object.assign(err, { refused: true }));
+      else reject(new Error(`电视没有响应，可能已关机或休眠，请打开电视后重试（${err.message}）`));
+    });
     req.end(body);
   });
 }
@@ -163,10 +188,10 @@ class DlnaRenderer {
     this.sinkProtocols = null;
   }
 
-  async call(service, action, args = {}) {
+  async call(service, action, args = {}, timeout = undefined) {
     const svc = this.desc.services[service];
     if (!svc || !svc.controlURL) throw new Error(`Renderer has no ${service} service`);
-    return soapRequest(svc.controlURL, svc.serviceType || SERVICE[service], action, args);
+    return soapRequest(svc.controlURL, svc.serviceType || SERVICE[service], action, args, timeout);
   }
 
   avt(action, args = {}) {
@@ -177,10 +202,11 @@ class DlnaRenderer {
   async getSinkProtocols() {
     if (this.sinkProtocols) return this.sinkProtocols;
     try {
-      const xml = await this.call('ConnectionManager', 'GetProtocolInfo');
+      const xml = await this.call('ConnectionManager', 'GetProtocolInfo', {}, 4000);
       const sink = textOf(xml, 'Sink') || '';
       this.sinkProtocols = sink.split(',').map((p) => p.trim()).filter(Boolean);
-    } catch {
+    } catch (err) {
+      if (!(err instanceof UpnpError)) return []; // asleep right now; ask again next time
       this.sinkProtocols = [];
     }
     return this.sinkProtocols;
@@ -206,6 +232,7 @@ class DlnaRenderer {
     try {
       await set(meta);
     } catch (first) {
+      if (!first.refused) throw first;
       // Busy renderers want a Stop first; picky ones reject our metadata.
       await this.avt('Stop').catch(() => {});
       try {
@@ -217,6 +244,7 @@ class DlnaRenderer {
     try {
       await this.avt('Play', { Speed: 1 });
     } catch (err) {
+      if (!err.refused) throw err;
       // Some TVs auto-play after SetAVTransportURI and answer 701 (transition not available).
       await new Promise((r) => setTimeout(r, 800));
       await this.avt('Play', { Speed: 1 }).catch((e) => {

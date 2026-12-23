@@ -5,6 +5,9 @@
 
 const { spawn, spawnSync } = require('node:child_process');
 const { detectKind } = require('../media');
+const { publicGuard, lanGuard } = require('../util/net-guard');
+const { startGuardProxy } = require('../util/guard-proxy');
+const { pickForwardHeaders } = require('../proxy/relay');
 const log = require('../util/log');
 
 let ytdlpBin;
@@ -100,7 +103,7 @@ async function extractWithYtdlp(pageUrl, { timeoutMs = 45000 } = {}) {
   try {
     const info = await runJson(
       ytdlpBin,
-      ['-J', '--no-playlist', '--no-warnings', '-f', 'b/bv*+ba', pageUrl],
+      ['-J', '--no-playlist', '--no-warnings', '-f', 'b/bv*+ba', '--', pageUrl],
       timeoutMs,
     );
     return candidatesFromYtdlp(info);
@@ -125,31 +128,60 @@ function headlessAvailable() {
 
 function cookieList(cookieHeader, pageUrl) {
   if (!cookieHeader) return [];
-  const { hostname } = new URL(pageUrl);
+  const { hostname, protocol } = new URL(pageUrl);
+  const secure = protocol === 'https:';
   return cookieHeader
     .split(/;\s*/)
     .map((p) => p.split('='))
     .filter(([k]) => k)
-    .map(([name, ...v]) => ({ name: name.trim(), value: v.join('='), domain: hostname, path: '/' }));
+    .map(([name, ...v]) => ({ name: name.trim(), value: v.join('=') }))
+    // "__Host-" cookies must not name a domain.
+    .map((c) => (/^__Host-/i.test(c.name) ? { ...c, url: new URL('/', pageUrl).href } : { ...c, domain: hostname, path: '/', secure }));
+}
+
+/** Untrusted pages belong in Chromium's sandbox, which Playwright leaves off by default. */
+async function launchChromium(chromium, proxy) {
+  // WebRTC is the one thing that would not go through the proxy.
+  const args = ['--autoplay-policy=no-user-gesture-required', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--webrtc-ip-handling-policy=disable_non_proxied_udp'];
+  if (process.getuid?.() !== 0) {
+    try {
+      return await chromium.launch({ args, proxy, chromiumSandbox: true });
+    } catch (err) {
+      log.warn('extract', `Chromium sandbox unavailable, running without it: ${err.message.split('\n')[0]}`);
+    }
+  }
+  return chromium.launch({ args, proxy });
 }
 
 /**
  * Load the page in headless Chromium, tap the first video, and record media
  * requests together with the exact headers the browser sent.
  */
-async function extractWithHeadless(pageUrl, { headers = {}, timeoutMs = 20000 } = {}) {
-  if (!headlessAvailable()) return [];
+function extractWithHeadless(pageUrl, options = {}) {
+  if (!headlessAvailable()) return Promise.resolve([]);
+  // A browser needs hundreds of megabytes: one at a time.
+  const run = headlessQueue.then(() => sniffWithChromium(pageUrl, options));
+  headlessQueue = run.catch(() => {});
+  return run;
+}
+let headlessQueue = Promise.resolve();
+
+async function sniffWithChromium(pageUrl, { headers = {}, timeoutMs = 20000, publicOnly = false, guard = publicOnly ? publicGuard : lanGuard } = {}) {
   const { chromium } = require('playwright');
   let browser;
+  let proxy;
   const found = new Map();
   try {
-    browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+    proxy = await startGuardProxy(guard); // keeps the page's scripts off the LAN
+    browser = await launchChromium(chromium, { server: proxy.url });
     const context = await browser.newContext({
       userAgent: headers['user-agent'],
       viewport: { width: 412, height: 860 },
       isMobile: true,
+      acceptDownloads: false,
     });
-    await context.addCookies(cookieList(headers.cookie, pageUrl)).catch(() => {});
+    // One by one: a single cookie Chromium dislikes would otherwise drop them all.
+    for (const c of cookieList(headers.cookie, pageUrl)) await context.addCookies([c]).catch(() => {});
     const page = await context.newPage();
     let firstHit = null;
     page.on('request', async (req) => {
@@ -157,7 +189,7 @@ async function extractWithHeadless(pageUrl, { headers = {}, timeoutMs = 20000 } 
       const kind = detectKind(url);
       if (!kind || found.has(url)) return;
       if (kind === 'progressive' && req.resourceType() === 'image') return;
-      found.set(url, { url, kind, headers: await req.allHeaders().catch(() => req.headers()), how: 'headless' });
+      found.set(url, { url, kind, headers: pickForwardHeaders(await req.allHeaders().catch(() => req.headers())), how: 'headless' });
       firstHit = firstHit || Date.now();
     });
     page.on('response', async (res) => {
@@ -168,7 +200,7 @@ async function extractWithHeadless(pageUrl, { headers = {}, timeoutMs = 20000 } 
       found.set(url, {
         url,
         kind: detectKind(url, ct) || 'progressive',
-        headers: await res.request().allHeaders().catch(() => ({})),
+        headers: pickForwardHeaders(await res.request().allHeaders().catch(() => ({}))),
         how: 'headless',
       });
       firstHit = firstHit || Date.now();
@@ -198,6 +230,7 @@ async function extractWithHeadless(pageUrl, { headers = {}, timeoutMs = 20000 } 
     return [...found.values()];
   } finally {
     await browser?.close().catch(() => {});
+    await proxy?.close();
   }
 }
 

@@ -3,8 +3,8 @@
 // IPv4 interface and also listen for NOTIFY announcements on 239.255.255.250.
 
 const dgram = require('node:dgram');
-const os = require('node:os');
 const { EventEmitter } = require('node:events');
+const { ipv4Interfaces, InterfaceSockets } = require('./interfaces');
 const log = require('../util/log');
 
 const SSDP_ADDR = '239.255.255.250';
@@ -34,67 +34,53 @@ function parseSsdpMessage(buf) {
   return { startLine: startLine.trim(), headers };
 }
 
-function ipv4Interfaces() {
-  const out = [];
-  for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
-    for (const a of addrs || []) {
-      if (a.family === 'IPv4' && !a.internal) out.push({ name, address: a.address, netmask: a.netmask });
-    }
-  }
-  return out;
-}
-
 class SsdpDiscovery extends EventEmitter {
-  constructor({ searchTargets = [MEDIA_RENDERER], interval = 30000, extraTargets = [] } = {}) {
+  constructor({ searchTargets = [MEDIA_RENDERER], interval = 30000, extraTargets = [], interfaces = ipv4Interfaces } = {}) {
     super();
     this.searchTargets = searchTargets;
     this.interval = interval;
     // Unicast SSDP targets (host:port) – useful in containers/VPNs without multicast.
     this.extraTargets = extraTargets;
-    this.sockets = [];
+    this.sockets = new InterfaceSockets({
+      name: 'ssdp',
+      interfaces,
+      onMessage: (msg, rinfo) => this.onMessage(msg, rinfo),
+      onReady: (sock, address) => {
+        sock.setMulticastTTL(4);
+        this.join(address);
+        this.searchOn(sock);
+      },
+    });
     this.listener = null;
     this.timer = null;
   }
 
   start() {
-    const ifaces = ipv4Interfaces();
-    const bindAddrs = ifaces.length ? ifaces.map((i) => i.address) : ['0.0.0.0'];
-    for (const address of bindAddrs) {
-      const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-      sock.on('message', (msg, rinfo) => this.onMessage(msg, rinfo));
-      sock.on('error', (err) => log.debug('ssdp', `socket ${address}: ${err.message}`));
-      sock.bind(0, address, () => {
-        try {
-          sock.setMulticastTTL(4);
-          if (address !== '0.0.0.0') sock.setMulticastInterface(address);
-        } catch {
-          /* best effort */
-        }
-        this.searchOn(sock);
-      });
-      this.sockets.push(sock);
-    }
-
     // Passive listener for NOTIFY (may fail if port 1900 is taken; that's fine).
     const listener = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    this.listener = listener;
     listener.on('error', (err) => {
       log.debug('ssdp', `NOTIFY listener disabled: ${err.message}`);
+      if (this.listener !== listener) return;
+      this.listener = null;
       listener.close();
     });
     listener.on('message', (msg, rinfo) => this.onMessage(msg, rinfo));
     listener.bind(SSDP_PORT, () => {
-      for (const i of ifaces) {
-        try {
-          listener.addMembership(SSDP_ADDR, i.address);
-        } catch {
-          /* ignore */
-        }
-      }
+      for (const address of this.sockets.addresses()) this.join(address);
     });
-    this.listener = listener;
 
+    this.sockets.sync();
     this.timer = setInterval(() => this.search(), this.interval);
     this.timer.unref();
+  }
+
+  join(address) {
+    try {
+      this.listener?.addMembership(SSDP_ADDR, address);
+    } catch {
+      /* already joined, or no multicast on this interface */
+    }
   }
 
   searchOn(sock) {
@@ -109,13 +95,7 @@ class SsdpDiscovery extends EventEmitter {
   }
 
   search() {
-    for (const s of this.sockets) {
-      try {
-        this.searchOn(s);
-      } catch {
-        /* socket may be closed */
-      }
-    }
+    this.sockets.each((s) => this.searchOn(s));
   }
 
   onMessage(msg, rinfo) {
@@ -140,19 +120,9 @@ class SsdpDiscovery extends EventEmitter {
 
   stop() {
     clearInterval(this.timer);
-    for (const s of this.sockets) {
-      try {
-        s.close();
-      } catch {
-        /* ignore */
-      }
-    }
-    try {
-      this.listener?.close();
-    } catch {
-      /* ignore */
-    }
-    this.sockets = [];
+    this.sockets.close();
+    this.listener?.close();
+    this.listener = null;
   }
 }
 

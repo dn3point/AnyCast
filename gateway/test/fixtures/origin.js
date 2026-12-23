@@ -95,12 +95,47 @@ function startOrigin({ realDir = null } = {}) {
   });
 </script></body></html>`), { 'Set-Cookie': `${COOKIE}; Path=/` });
     }
+    // Asks which DRM exists (as many players do for any video); "?play" really uses it.
     if (p === '/drm.html') {
       return send(200, 'text/html; charset=utf-8', Buffer.from(`<!doctype html><html><head><title>DRM 页面</title></head>
 <body><video id="v"></video><script>
-  navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }])
-    .catch(function () {}).finally(function () { document.title = 'DRM ready'; });
+  var play = location.search === '?play';
+  navigator.requestMediaKeySystemAccess(play ? 'com.test.drm' : 'com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }] }])
+    .then(function (a) { return a.createMediaKeys(); })
+    .then(function (k) { if (play) return document.getElementById('v').setMediaKeys(k); })
+    .catch(function () {}).then(function () { document.title = 'DRM ready'; });
 </script></body></html>`));
+    }
+    // What a player with several qualities, a language and subtitles loads, in order.
+    if (p === '/multi.html') {
+      return send(200, 'text/html; charset=utf-8', Buffer.from(`<!doctype html><html><head><title>第 1 集</title></head>
+<body><video id="v"></video><script>
+  function play(ep) {
+    return ['main', 'v1080', 'audio-en', 'subs-zh'].reduce(function (p, f) {
+      return p.then(function () { return fetch('/multi/' + ep + '/' + f + '.m3u8').then(function (r) { return r.text(); }); });
+    }, Promise.resolve());
+  }
+  window.next = function () { history.pushState(null, '', '/multi.html?ep=2'); document.title = '第 2 集'; return play('ep2'); };
+  play('ep1').then(function () { document.body.dataset.ready = 1; });
+</script></body></html>`));
+    }
+    if (p.startsWith('/multi/')) {
+      return send(200, 'application/vnd.apple.mpegurl', Buffer.from(p.endsWith('/main.m3u8')
+        ? '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",URI="audio-en.m3u8"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="zh",URI="subs-zh.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="a",SUBTITLES="s"\nv1080.m3u8\n'
+        : '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n/open/seg0.ts\n#EXT-X-ENDLIST\n'));
+    }
+    // A stream whose pieces are called like videos.
+    if (p === '/pieces.html') {
+      return send(200, 'text/html; charset=utf-8', Buffer.from(`<!doctype html><html><head><title>分段</title></head><body><script>
+  fetch('/open/index.m3u8').then(function (r) { return r.text(); }).then(async function () {
+    for (var i = 0; i < 45; i++) await fetch('/pieces/seg-' + i + '.mp4').then(function (r) { return r.arrayBuffer(); });
+    document.body.dataset.ready = 1;
+  });
+</script></body></html>`));
+    }
+    if (p.startsWith('/pieces/')) return send(200, 'video/mp4', Buffer.alloc(2000));
+    if (p === '/outer.html') {
+      return send(200, 'text/html; charset=utf-8', Buffer.from(`<!doctype html><title>聚合站</title><h1>影片</h1><iframe src="${base.replace('127.0.0.1', 'localhost')}/multi.html"></iframe>`));
     }
     if (p === '/set-cookie') {
       return send(200, 'text/plain', Buffer.from('ok'), { 'Set-Cookie': `${COOKIE}; Path=/` });

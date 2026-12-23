@@ -8,12 +8,16 @@
     :root { --bg: #000; --text: #e8efed; --muted: #8fa19c; --accent: #2dd4bf; color-scheme: dark; }
     html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
       font: 22px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif; }
-    video { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; }
-    .idle { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 5vh 6vw; gap: 0.6em; }
-    .idle h1 { font-size: 2.2em; margin: 0; color: var(--accent); }
+    video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: #000; object-fit: contain; }
+    .idle { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 5vh 6vw; }
+    .idle > * + * { margin-top: 0.6em; }
+    .idle h1 { font-size: 2.2em; margin: 0;  color: var(--accent); }
     .idle .name { font-size: 1.2em; }
     .idle .hint { color: var(--muted); max-width: 32em; }
     .idle code { color: var(--text); background: #16211f; padding: 0.1em 0.4em; border-radius: 6px; }
+    #pair input { font: inherit; width: 9em; text-align: center; letter-spacing: 0.1em; padding: 0.3em; border-radius: 10px; border: 2px solid var(--muted); background: #16211f; color: var(--text); }
+    #pair button { font: inherit; padding: 0.35em 1.2em; border-radius: 10px; border: 2px solid transparent; background: var(--accent); color: #04201c; }
+    #pair input:focus, #pair button:focus { outline: 3px solid var(--text); }
     .status { position: fixed; left: 2vw; bottom: 2vh; color: var(--muted); font-size: 0.75em; }
     .osd { position: fixed; top: 3vh; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.7); padding: 0.4em 1em; border-radius: 10px; font-size: 0.9em; }
     [hidden] { display: none !important; }
@@ -25,32 +29,46 @@
     <h1>AnyCast</h1>
     <div class="name" id="name"></div>
     <div class="hint">在手机上打开 <code id="phoneUrl"></code>，选择本设备即可投屏。</div>
+    <form id="pair" hidden>
+      <p id="pairText">请输入配对码（在手机页面的“找不到电视？”里）</p>
+      <input id="pairCode" type="tel" autocomplete="off" aria-label="配对码"> <button type="submit">连接</button>
+    </form>
   </div>
   <div id="osd" class="osd" hidden></div>
   <div id="status" class="status">正在连接网关…</div>
 
   <script>
+  // TV browsers are old (webOS 3 is Chromium 38): ES5 only, no fetch, no URLSearchParams.
   (function () {
     'use strict';
-    // Pinned CDN builds, loaded only when the TV cannot play HLS / DASH natively.
-    var HLS_JS = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
-    var DASH_JS = 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
+    // Served by the gateway itself, so the TV needs no internet access of its own.
+    var HLS_JS = '/static/vendor/hls-1.5.17.min.js';
+    var DASH_JS = '/static/vendor/dash-4.7.4.min.js';
 
     var video = document.getElementById('v');
-    var params = new URLSearchParams(location.search);
-    var token = params.get('token');
-    var id = params.get('id');
-    try { id = id || localStorage.getItem('anycast.receiver.id'); } catch (e) {}
+    function recall(key) { try { return localStorage.getItem('anycast.receiver.' + key); } catch (e) { return null; } }
+    function remember(key, value) { try { localStorage.setItem('anycast.receiver.' + key, value); } catch (e) {} }
+
+    var params = {};
+    location.search.slice(1).split('&').forEach(function (kv) {
+      var i = kv.indexOf('=');
+      if (i > 0) params[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' '));
+    });
+    var token = params.token || recall('token');
+    var id = params.id || recall('id');
     if (!id) {
       id = 'tv' + Math.random().toString(36).slice(2, 10);
-      try { localStorage.setItem('anycast.receiver.id', id); } catch (e) {}
+      remember('id', id);
     }
-    var name = params.get('name') || '电视浏览器';
+    var name = params.name || '电视浏览器';
     document.getElementById('name').textContent = '本设备：' + name;
-    document.getElementById('phoneUrl').textContent = location.origin + '/';
+    document.getElementById('phoneUrl').textContent = location.protocol + '//' + location.host + '/';
 
     var player = null; // hls.js / dash.js instance
+    var loadId = null; // which cast the reports are about
+    var started = false; // has this video ever played?
     var lastError = null;
+    var needsKey = false; // the browser allows no sound before a key press on this page
     var osdTimer = null;
 
     function osd(text) {
@@ -58,17 +76,30 @@
       el.textContent = text;
       el.hidden = false;
       clearTimeout(osdTimer);
-      osdTimer = setTimeout(function () { el.hidden = true; }, 2500);
+      osdTimer = setTimeout(function () {
+        if (needsKey) el.textContent = KEY_HINT; else el.hidden = true;
+      }, 2500);
+    }
+    var KEY_HINT = '按遥控器“确认”键开启声音';
+
+    function soundOn() {
+      needsKey = false;
+      video.muted = false;
+      osd('声音已开启');
     }
 
+    var scripts = {};
     function loadScript(src) {
-      return new Promise(function (resolve, reject) {
-        var s = document.createElement('script');
-        s.src = src;
-        s.onload = resolve;
-        s.onerror = function () { reject(new Error('无法加载播放器脚本（电视无法访问外网？）')); };
-        document.head.appendChild(s);
-      });
+      if (!scripts[src]) {
+        scripts[src] = new Promise(function (resolve, reject) {
+          var s = document.createElement('script');
+          s.src = src;
+          s.onload = resolve;
+          s.onerror = function () { delete scripts[src]; reject(new Error('无法从网关加载播放器脚本')); };
+          document.head.appendChild(s);
+        });
+      }
+      return scripts[src];
     }
 
     function reset() {
@@ -78,55 +109,82 @@
       }
       video.removeAttribute('src');
       video.load();
+      started = false;
+      lastError = null;
     }
 
     function play() {
       var p = video.play();
       if (p && p.catch) {
-        p.catch(function () {
+        p.catch(function (e) {
+          if (!e || e.name !== 'NotAllowedError') return; // real errors arrive as 'error' events
           // Autoplay with sound blocked: start muted, ask for a key press.
+          needsKey = true;
           video.muted = true;
-          video.play().catch(function () {});
-          osd('按遥控器“确认”键开启声音');
+          var again = video.play();
+          if (again && again.catch) again.catch(function () {});
+          osd(KEY_HINT);
         });
       }
     }
 
+    function fatal(mine, text) {
+      if (mine !== loadId) return;
+      lastError = text;
+      report();
+    }
+
+    function playHls(url, live, mine) {
+      if (!window.Hls || !window.Hls.isSupported()) throw new Error('此浏览器不支持 HLS');
+      var retries = 2;
+      var h = new window.Hls({ enableWorker: true, lowLatencyMode: Boolean(live) });
+      player = h;
+      h.on(window.Hls.Events.ERROR, function (e, data) {
+        if (!data.fatal) return;
+        // One bad segment should not end the film.
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && retries-- > 0) { h.recoverMediaError(); return; }
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && started && retries-- > 0) { h.startLoad(); return; }
+        fatal(mine, 'HLS 播放错误：' + data.details);
+      });
+      h.loadSource(url);
+      h.attachMedia(video);
+      play();
+    }
+
+    function playDash(url, mine) {
+      player = window.dashjs.MediaPlayer().create();
+      player.on('error', function (e) {
+        fatal(mine, 'DASH 播放错误：' + ((e.error && (e.error.message || e.error.code)) || '未知'));
+      });
+      player.initialize(video, url, true);
+      play();
+    }
+
     function load(msg) {
       reset();
-      lastError = null;
+      if (!needsKey) video.muted = false;
+      loadId = msg.loadId || null;
+      var mine = loadId;
       document.getElementById('idle').hidden = true;
       osd(msg.title || '正在加载…');
-      var url = msg.url;
       var mime = msg.mime || '';
-      if (/mpegurl/i.test(mime) && !video.canPlayType('application/vnd.apple.mpegurl')) {
-        return loadScript(HLS_JS).then(function () {
-          if (!window.Hls || !window.Hls.isSupported()) throw new Error('此浏览器不支持 HLS');
-          player = new window.Hls({ enableWorker: true, lowLatencyMode: Boolean(msg.live) });
-          player.on(window.Hls.Events.ERROR, function (e, data) {
-            if (data.fatal) lastError = 'HLS 播放错误：' + data.details;
-          });
-          player.loadSource(url);
-          player.attachMedia(video);
-          play();
-        }).catch(function (e) { lastError = e.message; });
+      var hls = /mpegurl/i.test(mime) && !video.canPlayType('application/vnd.apple.mpegurl');
+      var dash = /dash\+xml/i.test(mime);
+      if (!hls && !dash) {
+        video.src = msg.url;
+        play();
+        return;
       }
-      if (/dash\+xml/i.test(mime)) {
-        return loadScript(DASH_JS).then(function () {
-          player = window.dashjs.MediaPlayer().create();
-          player.initialize(video, url, true);
-          play();
-        }).catch(function (e) { lastError = e.message; });
-      }
-      video.src = url;
-      play();
-      return Promise.resolve();
+      loadScript(hls ? HLS_JS : DASH_JS).then(function () {
+        if (mine !== loadId) return; // something else was cast meanwhile
+        if (hls) playHls(msg.url, msg.live, mine); else playDash(msg.url, mine);
+      }).catch(function (e) { fatal(mine, e.message); });
     }
 
     function handle(msg) {
       switch (msg.type) {
         case 'load': load(msg); break;
-        case 'play': video.play(); break;
+        case 'play': play(); break;
         case 'pause': video.pause(); break;
         case 'stop':
           reset();
@@ -134,8 +192,9 @@
           break;
         case 'seek': video.currentTime = Number(msg.value) || 0; break;
         case 'volume':
-          video.muted = false;
           video.volume = Math.max(0, Math.min(1, Number(msg.value) / 100));
+          // Unmuting without a key press would make the browser pause the film.
+          if (!needsKey) video.muted = false;
           osd('音量 ' + Math.round(video.volume * 100));
           break;
         default: break;
@@ -143,9 +202,9 @@
     }
 
     function stateName() {
-      if (!video.currentSrc && !player) return 'idle';
-      if (video.error) return 'stopped';
-      if (video.ended) return 'stopped';
+      if (!document.getElementById('idle').hidden) return 'idle';
+      if (lastError || video.error || video.ended) return 'stopped';
+      if (!started) return 'loading';
       if (video.paused) return 'paused';
       if (video.readyState < 3) return 'loading';
       return 'playing';
@@ -153,18 +212,19 @@
 
     function report() {
       var body = {
+        loadId: loadId || undefined,
         state: stateName(),
         position: isFinite(video.currentTime) ? video.currentTime : null,
         duration: isFinite(video.duration) ? video.duration : null,
-        volume: Math.round((video.muted ? 0 : video.volume) * 100),
+        volume: Math.round(video.volume * 100),
+        muted: needsKey || undefined,
       };
-      var err = lastError || (video.error ? '无法播放该视频（错误码 ' + video.error.code + '）' : null);
+      var err = lastError || (video.error && video.currentSrc ? '无法播放该视频（错误码 ' + video.error.code + '）' : null);
       if (err) body.error = err;
-      fetch('/api/receivers/' + encodeURIComponent(id) + '/status' + (token ? '?token=' + encodeURIComponent(token) : ''), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }).catch(function () {});
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/receivers/' + encodeURIComponent(id) + '/status' + (token ? '?token=' + encodeURIComponent(token) : ''));
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.send(JSON.stringify(body));
     }
 
     function connect() {
@@ -176,20 +236,50 @@
         try { handle(JSON.parse(e.data)); } catch (err) { lastError = err.message; }
         setTimeout(report, 300);
       };
-      es.onerror = function () { status.textContent = '与网关的连接中断，正在重连…'; };
+      es.onerror = function () {
+        status.textContent = '与网关的连接中断，正在重连…';
+        // 2 = CLOSED: the browser gave up (e.g. an HTTP error), so start over ourselves.
+        if (es.readyState === 2) { es.close(); checkCode(); }
+      };
     }
 
-    // Remote control keys.
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' || e.key === ' ') {
-        if (video.muted) { video.muted = false; osd('声音已开启'); }
-        else if (video.paused) video.play(); else video.pause();
-      } else if (e.key === 'ArrowRight') { video.currentTime += 10; osd('+10 秒'); }
-      else if (e.key === 'ArrowLeft') { video.currentTime -= 10; osd('-10 秒'); }
-      else if (e.key === 'ArrowUp') { video.volume = Math.min(1, video.volume + 0.1); osd('音量 ' + Math.round(video.volume * 100)); }
-      else if (e.key === 'ArrowDown') { video.volume = Math.max(0, video.volume - 0.1); osd('音量 ' + Math.round(video.volume * 100)); }
+    // The gateway wants a pairing code (it runs with --token), or it is just away.
+    function checkCode() {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', '/api/receivers/check' + (token ? '?token=' + encodeURIComponent(token) : ''));
+      xhr.onload = function () {
+        if (xhr.status !== 401) { setTimeout(connect, 5000); return; }
+        document.getElementById('status').textContent = '网关启用了访问令牌，需要配对码';
+        if (token) document.getElementById('pairText').textContent = '配对码不对，请重新输入（在手机页面的“找不到电视？”里）';
+        document.getElementById('pair').hidden = false;
+        document.getElementById('pairCode').focus();
+      };
+      xhr.onerror = function () { setTimeout(connect, 5000); };
+      xhr.send();
+    }
+    document.getElementById('pair').addEventListener('submit', function (e) {
+      e.preventDefault();
+      token = document.getElementById('pairCode').value.replace(/\s/g, '');
+      remember('token', token);
+      document.getElementById('pair').hidden = true;
+      connect();
     });
 
+    // Remote control keys. Old TV browsers only provide keyCode.
+    var KEYS = { 13: 'Enter', 32: 'Enter', 37: 'ArrowLeft', 38: 'ArrowUp', 39: 'ArrowRight', 40: 'ArrowDown' };
+    document.addEventListener('keydown', function (e) {
+      if (!document.getElementById('pair').hidden) return; // typing the pairing code
+      var key = KEYS[e.keyCode] || e.key;
+      if (key === 'Enter') {
+        if (video.muted) soundOn();
+        else if (video.paused) play(); else video.pause();
+      } else if (key === 'ArrowRight') { video.currentTime += 10; osd('+10 秒'); }
+      else if (key === 'ArrowLeft') { video.currentTime -= 10; osd('-10 秒'); }
+      else if (key === 'ArrowUp') { video.volume = Math.min(1, video.volume + 0.1); osd('音量 ' + Math.round(video.volume * 100)); }
+      else if (key === 'ArrowDown') { video.volume = Math.max(0, video.volume - 0.1); osd('音量 ' + Math.round(video.volume * 100)); }
+    });
+
+    video.addEventListener('playing', function () { started = true; });
     ['playing', 'pause', 'ended', 'error', 'waiting'].forEach(function (ev) { video.addEventListener(ev, report); });
     setInterval(report, 2000);
     connect();

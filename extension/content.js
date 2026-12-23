@@ -10,15 +10,13 @@
   var isTop = window === window.top;
   var gotHello = false;
   var button = null;
+  var dismissed = false;
 
   function send(msg) {
     try {
       var p = ext.runtime.sendMessage(msg);
       if (p && p.catch) p.catch(function () {});
-      return p;
-    } catch (e) {
-      return null;
-    }
+    } catch (e) { /* extension was reloaded */ }
   }
 
   window.addEventListener('message', function (e) {
@@ -28,7 +26,7 @@
       gotHello = true;
       return;
     }
-    var p = send({
+    send({
       type: 'anycast:found',
       items: d.items || [],
       drm: d.drm || null,
@@ -37,8 +35,15 @@
       isTop: isTop,
       title: isTop ? document.title : null,
     });
-    if (p && p.then) p.then(function (r) { if (r && r.count) showButton(r.count); });
   });
+
+  // The background counts what all frames and the network sniffer found; the
+  // player usually sits in an iframe, the button belongs on the page itself.
+  if (isTop) {
+    ext.runtime.onMessage.addListener(function (msg) {
+      if (msg && msg.type === 'anycast:count' && msg.count) showButton(msg.count);
+    });
+  }
 
   // Browsers without `world: "MAIN"` support: inject the sniffer as a page script.
   setTimeout(function () {
@@ -53,9 +58,10 @@
   }, 0);
 
   function showButton(count) {
-    if (!isTop || !document.body) return;
+    if (dismissed) return;
+    if (!document.body) { document.addEventListener('DOMContentLoaded', function () { showButton(count); }, { once: true }); return; }
     ext.storage.local.get({ floatingButton: true }).then(function (s) {
-      if (!s.floatingButton) return;
+      if (!s.floatingButton || dismissed) return;
       if (button) {
         button.label.textContent = '投屏 (' + count + ')';
         return;
@@ -81,6 +87,7 @@
       close.style.cssText = 'margin-left:4px;opacity:.8;font-size:16px;';
       close.addEventListener('click', function (e) {
         e.stopPropagation();
+        dismissed = true;
         host.remove();
       });
       btn.appendChild(close);

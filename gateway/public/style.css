@@ -234,3 +234,5 @@ code { font-size: 12px; background: var(--bg); padding: 1px 5px; border-radius: 
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+
+.now-failed { color: var(--danger); }

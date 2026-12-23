@@ -25,21 +25,30 @@ function unescapeXml(value) {
   });
 }
 
-function tagRegex(name) {
-  // Matches <name>, <ns:name>, <name attr="..."> ... </name> (non-greedy).
-  return new RegExp(
-    `<(?:[\\w.-]+:)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?${name}\\s*>`,
-    'gi',
-  );
-}
-
-function findAll(xml, name) {
-  return [...String(xml).matchAll(tagRegex(name))].map((m) => m[1]);
+/**
+ * Contents of every <name>...</name>, with or without a namespace prefix.
+ * Scans forward once: the documents come from strangers, and a lazy
+ * "open...close" regex takes minutes on a megabyte of unclosed tags.
+ */
+function findAll(xml, name, max = Infinity) {
+  const text = String(xml);
+  const open = new RegExp(`<(?:[\\w.-]+:)?${name}(?:\\s[^<>]*)?>`, 'gi');
+  const close = new RegExp(`</(?:[\\w.-]+:)?${name}\\s*>`, 'gi');
+  const out = [];
+  while (out.length < max) {
+    const start = open.exec(text);
+    if (!start) break;
+    close.lastIndex = open.lastIndex;
+    const end = close.exec(text);
+    if (!end) break;
+    out.push(text.slice(open.lastIndex, end.index));
+    open.lastIndex = close.lastIndex;
+  }
+  return out;
 }
 
 function findFirst(xml, name) {
-  const m = tagRegex(name).exec(String(xml));
-  return m ? m[1] : null;
+  return findAll(xml, name, 1)[0] ?? null;
 }
 
 function textOf(xml, name) {

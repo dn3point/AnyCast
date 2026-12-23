@@ -3,9 +3,8 @@
 // (_googlecast._tcp.local). Uses "legacy unicast" queries from an ephemeral
 // port so it does not fight avahi/Bonjour for UDP 5353.
 
-const dgram = require('node:dgram');
 const { EventEmitter } = require('node:events');
-const { ipv4Interfaces } = require('./ssdp');
+const { ipv4Interfaces, InterfaceSockets } = require('./interfaces');
 const log = require('../util/log');
 
 const TYPE = { A: 1, PTR: 12, TXT: 16, AAAA: 28, SRV: 33, ANY: 255 };
@@ -178,10 +177,11 @@ function castDevicesFromPacket(packet, fallbackAddress) {
     const txt = all.find((r) => r.type === TYPE.TXT && lc(r.name) === lc(instance));
     const a = srv && all.find((r) => r.type === TYPE.A && lc(r.name) === lc(srv.data.target));
     const t = (txt && txt.data) || {};
+    const text = (v) => (typeof v === 'string' && v) || null; // a TXT entry without "=" decodes to true
     out.push({
-      id: t.id || instance,
-      name: t.fn || instance.split('._googlecast')[0],
-      model: t.md || 'Chromecast',
+      id: text(t.id) || instance,
+      name: text(t.fn) || instance.split('._googlecast')[0],
+      model: text(t.md) || 'Chromecast',
       host: (a && a.data) || fallbackAddress,
       port: srv ? srv.data.port : 8009,
     });
@@ -190,34 +190,25 @@ function castDevicesFromPacket(packet, fallbackAddress) {
 }
 
 class MdnsDiscovery extends EventEmitter {
-  constructor({ interval = 30000 } = {}) {
+  constructor({ interval = 30000, interfaces = ipv4Interfaces } = {}) {
     super();
     this.interval = interval;
-    this.sockets = [];
-  }
-
-  start() {
-    const ifaces = ipv4Interfaces();
-    for (const { address } of ifaces.length ? ifaces : [{ address: '0.0.0.0' }]) {
-      const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-      sock.on('error', (err) => log.debug('mdns', `socket ${address}: ${err.message}`));
-      sock.on('message', (msg, rinfo) => {
+    this.sockets = new InterfaceSockets({
+      name: 'mdns',
+      interfaces,
+      onMessage: (msg, rinfo) => {
         try {
           for (const dev of castDevicesFromPacket(decodePacket(msg), rinfo.address)) this.emit('device', dev);
         } catch (err) {
           log.debug('mdns', `bad packet from ${rinfo.address}: ${err.message}`);
         }
-      });
-      sock.bind(0, address, () => {
-        try {
-          if (address !== '0.0.0.0') sock.setMulticastInterface(address);
-        } catch {
-          /* ignore */
-        }
-        this.queryOn(sock);
-      });
-      this.sockets.push(sock);
-    }
+      },
+      onReady: (sock) => this.queryOn(sock),
+    });
+  }
+
+  start() {
+    this.sockets.sync();
     this.timer = setInterval(() => this.query(), this.interval);
     this.timer.unref();
   }
@@ -228,25 +219,12 @@ class MdnsDiscovery extends EventEmitter {
   }
 
   query() {
-    for (const s of this.sockets) {
-      try {
-        this.queryOn(s);
-      } catch {
-        /* ignore */
-      }
-    }
+    this.sockets.each((s) => this.queryOn(s));
   }
 
   stop() {
     clearInterval(this.timer);
-    for (const s of this.sockets) {
-      try {
-        s.close();
-      } catch {
-        /* ignore */
-      }
-    }
-    this.sockets = [];
+    this.sockets.close();
   }
 }
 

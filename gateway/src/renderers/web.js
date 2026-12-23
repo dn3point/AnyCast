@@ -31,7 +31,9 @@ class WebReceiverHub extends EventEmitter {
       res,
       name: (name || '').slice(0, 60) || `电视浏览器 ${host}`,
       host,
+      origin: req.headers.host ? `http://${req.headers.host}` : null, // how this TV reaches us
       status: prev?.status || { state: 'idle' },
+      loadId: prev?.loadId || null,
       lastSeen: Date.now(),
     };
     this.clients.set(rid, client);
@@ -53,12 +55,25 @@ class WebReceiverHub extends EventEmitter {
     c.res.write(`data: ${JSON.stringify(message)}\n\n`);
   }
 
-  updateStatus(id, status) {
+  /** The page reports its complete state each time, so an old error does not stick. */
+  updateStatus(id, { loadId, ...status }) {
     const c = this.clients.get(id);
     if (!c) return false;
-    c.status = { ...c.status, ...status };
     c.lastSeen = Date.now();
+    // Still talking about the previous video.
+    if (loadId && c.loadId && loadId !== c.loadId) return true;
+    const pick = {};
+    for (const k of ['state', 'position', 'duration', 'volume', 'muted', 'error']) if (status[k] !== undefined) pick[k] = status[k];
+    c.status = pick;
     return true;
+  }
+
+  load(id, message) {
+    const loadId = crypto.randomBytes(4).toString('hex');
+    this.send(id, { type: 'load', loadId, ...message });
+    const c = this.clients.get(id);
+    c.loadId = loadId;
+    c.status = { state: 'loading', position: null, duration: null, volume: c.status.volume ?? null };
   }
 
   status(id) {
@@ -78,7 +93,7 @@ class WebRenderer {
   }
 
   async load({ url, mime, title, live, poster }) {
-    this.hub.send(this.id, { type: 'load', url, mime, title, live, poster });
+    this.hub.load(this.id, { url, mime, title, live, poster });
   }
 
   async play() {

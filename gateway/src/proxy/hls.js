@@ -75,6 +75,7 @@ function inspectHls(text, baseUrl) {
   const variants = [];
   const segments = [];
   const keys = [];
+  const renditions = [];
   let pendingStreamInf = null;
   for (const line of lines) {
     if (!line) continue;
@@ -89,6 +90,10 @@ function inspectHls(text, baseUrl) {
       if (m && isRewritable(m[1])) keys.push(safeResolve(m[1], baseUrl));
       continue;
     }
+    if (/^#EXT-X-(?:MEDIA|I-FRAME-STREAM-INF):/.test(line)) {
+      const m = /URI="([^"]*)"/.exec(line);
+      if (m) renditions.push(safeResolve(m[1], baseUrl));
+    }
     if (line.startsWith('#')) continue;
     const abs = safeResolve(line, baseUrl);
     if (pendingStreamInf) {
@@ -101,9 +106,13 @@ function inspectHls(text, baseUrl) {
   return {
     isMaster: variants.length > 0,
     variants: variants.sort((a, b) => b.bandwidth - a.bandwidth),
+    children: [...variants.map((v) => v.url), ...renditions].filter(Boolean), // playlists this one refers to
     segments,
     keys: keys.filter(Boolean),
-    live: variants.length === 0 && !lines.includes('#EXT-X-ENDLIST'),
+    encrypted: lines.some((l) => l.startsWith('#EXT-X-KEY:') && !l.includes('METHOD=NONE')),
+    live: variants.length === 0 && !lines.includes('#EXT-X-ENDLIST') && !lines.includes('#EXT-X-PLAYLIST-TYPE:VOD'),
+    fmp4: lines.some((l) => l.startsWith('#EXT-X-MAP')),
+    duration: lines.reduce((sum, l) => sum + (l.startsWith('#EXTINF:') ? parseFloat(l.slice(8)) || 0 : 0), 0),
   };
 }
 
